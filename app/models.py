@@ -140,6 +140,21 @@ class BatchCreate(BaseModel):
         ),
     ]
     auto_complete: bool = False
+    oncall_group: Annotated[
+        Optional[str],
+        Field(
+            default=None,
+            validation_alias=AliasChoices(
+                "oncall_group",
+                "duty_group",
+                "group",
+                "group_name",
+                "team",
+                "shift_group",
+                "reservation_group",
+            ),
+        ),
+    ] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -151,6 +166,14 @@ class BatchCreate(BaseModel):
     @field_validator("id")
     @classmethod
     def strip_id(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        value = value.strip()
+        return value or None
+
+    @field_validator("oncall_group")
+    @classmethod
+    def strip_oncall_group(cls, value: Optional[str]) -> Optional[str]:
         if value is None:
             return None
         value = value.strip()
@@ -293,3 +316,283 @@ class SimulatorRunRequest(BaseModel):
     unknown_compensation: List[str] = Field(default_factory=list)
     max_steps: int = 1000
     actor: str = "local-simulator"
+
+
+class DutyWindowSpec(BaseModel):
+    """A recurring weekly duty window, in UTC.
+
+    ``start``/``end`` are either ISO timestamps (a one-off window) or weekday
+    plus ``HH:MM`` values.  ``days`` uses Monday=0 .. Sunday=6, or weekday names
+    / three letter abbreviations.  An end clock earlier than the start clock
+    means the window crosses midnight into the following day.
+    """
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    start: Any = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "start", "start_at", "start_time", "from", "window_start", "begin"
+        ),
+    )
+    end: Any = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "end", "end_at", "end_time", "until", "window_end", "finish"
+        ),
+    )
+    days: Annotated[
+        List[Any],
+        Field(
+            default_factory=list,
+            validation_alias=AliasChoices(
+                "days", "weekdays", "day_of_week", "dow", "weekday"
+            ),
+        ),
+    ]
+    group: Annotated[
+        Optional[str],
+        Field(
+            default=None,
+            validation_alias=AliasChoices("group", "oncall_group", "team", "group_name"),
+        ),
+    ] = None
+
+    @field_validator("days", mode="before")
+    @classmethod
+    def _days_to_list(cls, value: Any) -> Any:
+        if value is None:
+            return []
+        if isinstance(value, (str, int)):
+            return [value]
+        return value
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_pair_list(cls, data: Any) -> Any:
+        if isinstance(data, (list, tuple)):
+            if len(data) != 2:
+                raise ValueError("A window pair must contain exactly [start, end].")
+            return {"start": data[0], "end": data[1]}
+        return data
+
+
+class OncallGroupConfig(BaseModel):
+    """Configuration for one on-call group.
+
+    ``duty_windows`` accepts either one-off ISO windows
+    (``{"start": "...", "end": "..."}``) or recurring windows with ``days`` and
+    ``HH:MM`` clock values.  ``max_concurrent_reservations`` caps how many
+    *active reservations* the group may hold in the same minute.
+    ``max_concurrent_runs`` is the separate cap on actually running batches.
+    """
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    name: Annotated[
+        Optional[str],
+        Field(default=None, validation_alias=AliasChoices("name", "group_name", "id")),
+    ] = None
+    duty_windows: Annotated[
+        Optional[List[DutyWindowSpec]],
+        Field(
+            default=None,
+            validation_alias=AliasChoices(
+                "duty_windows",
+                "windows",
+                "oncall_windows",
+                "shifts",
+                "duty_window",
+                "window",
+            ),
+        ),
+    ] = None
+    max_concurrent_reservations: Annotated[
+        Optional[int],
+        Field(
+            default=None,
+            ge=0,
+            validation_alias=AliasChoices(
+                "max_concurrent_reservations",
+                "max_reservations",
+                "reservation_limit",
+                "max_concurrent_batches",
+                "max_batches",
+                "concurrency_limit",
+                "limit",
+                "max_concurrent",
+            ),
+        ),
+    ] = None
+
+    max_concurrent_runs: Annotated[
+        Optional[int],
+        Field(
+            default=None,
+            ge=0,
+            validation_alias=AliasChoices(
+                "max_concurrent_runs",
+                "run_limit",
+                "max_running",
+                "max_active_runs",
+                "runtime_limit",
+            ),
+        ),
+    ] = None
+
+    @field_validator("duty_windows", mode="before")
+    @classmethod
+    def _single_window_to_list(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, dict):
+            return [value]
+        if isinstance(value, (list, tuple)) and len(value) == 2 and not isinstance(
+            value[0], (dict, list, tuple)
+        ):
+            return [value]
+        return value
+
+    @field_validator("name")
+    @classmethod
+    def strip_group_name(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        value = value.strip()
+        return value or None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _single_batch_limit(cls, data: Any) -> Any:
+        """A single cap is a cap on both reservations and actual runs."""
+
+        if not isinstance(data, dict):
+            return data
+        normalized = dict(data)
+        generic = None
+        for key in (
+            "max_concurrent_batches",
+            "max_batches",
+            "concurrency_limit",
+            "limit",
+            "max_concurrent",
+        ):
+            if normalized.get(key) is not None:
+                generic = normalized[key]
+                break
+        if generic is None:
+            return normalized
+        normalized.setdefault("max_concurrent_reservations", generic)
+        normalized.setdefault("max_concurrent_runs", generic)
+        return normalized
+
+
+class ReservationTimingFields(BaseModel):
+    """Shared timing payload for reservation create/update."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    start: Any = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "start",
+            "start_at",
+            "starts_at",
+            "start_time",
+            "window_start",
+            "from",
+            "not_before",
+            "eligible_from",
+            "earliest_start",
+        ),
+    )
+    end: Any = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "end",
+            "end_at",
+            "ends_at",
+            "end_time",
+            "window_end",
+            "until",
+            "deadline",
+            "latest_end",
+        ),
+    )
+    duration: Any = Field(default=None)
+    duration_minutes: Annotated[
+        Optional[float],
+        Field(
+            default=None,
+            validation_alias=AliasChoices(
+                "duration_minutes",
+                "expected_duration_minutes",
+                "estimated_minutes",
+                "estimated_duration_minutes",
+                "expected_minutes",
+            ),
+        ),
+    ] = None
+    duration_seconds: Annotated[
+        Optional[float],
+        Field(
+            default=None,
+            validation_alias=AliasChoices(
+                "duration_seconds",
+                "expected_duration_seconds",
+                "estimated_seconds",
+            ),
+        ),
+    ] = None
+    oncall_group: Annotated[
+        Optional[str],
+        Field(
+            default=None,
+            validation_alias=AliasChoices(
+                "oncall_group",
+                "duty_group",
+                "group",
+                "group_name",
+                "team",
+                "shift_group",
+            ),
+        ),
+    ] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _duration_alias_to_minutes(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        normalized = dict(data)
+        if normalized.get("duration") is not None:
+            return normalized
+        # Tolerate aliases that carry their unit in the key name.
+        for key in (
+            "expected_duration",
+            "estimated_duration",
+            "estimated_minutes",
+            "duration_mins",
+            "minutes",
+            "eta_minutes",
+        ):
+            if key in normalized and normalized[key] is not None:
+                normalized["duration_minutes"] = normalized[key]
+                return normalized
+        return normalized
+
+    @field_validator("oncall_group")
+    @classmethod
+    def strip_group(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        value = value.strip()
+        return value or None
+
+
+class ReservationCreate(ReservationTimingFields):
+    pass
+
+
+class ReservationUpdate(ReservationTimingFields):
+    pass

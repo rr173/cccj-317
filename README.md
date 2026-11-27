@@ -1,6 +1,6 @@
 # 发布批次恢复服务
 
-一个使用 **Python + FastAPI + SQLite** 的内部服务，用来记录模拟发布执行器对一组操作的领取、正向结果、补偿/回滚结果，以及人工确认恢复或接受残留。
+一个使用 **Python + FastAPI + SQLite** 的内部服务，用来记录模拟发布执行器对一组操作的领取、正向结果、补偿/回滚结果，以及人工确认恢复或接受残留；并支持按值班组的**发布预约**（维护时间预订）。
 
 服务不会连接真实部署系统，也不会执行 Shell 命令；`/simulator/*` 只在进程内按同一套状态机模拟执行器回报。
 
@@ -26,6 +26,8 @@ RELEASE_SERVICE_DB=/var/lib/release-service/state.sqlite3 \
 ```bash
 pytest -q
 ```
+
+服务端时钟默认取 UTC 当前时间；测试或演练时可通过 `create_app(clock=callable)` 注入固定时钟。
 
 ## 核心状态
 
@@ -90,6 +92,61 @@ pytest -q
     - 批次最终为 `CLOSED_RESIDUAL`，与 `CLOSED_CLEAN` 明确区分。
 13. 只有所有已领取操作都有明确最终处置（未执行、补偿成功、人工恢复或残留接受），批次才关闭并释放资源锁。历史锁记录仍可通过 `GET /resources?all=true` 查看。
 
+## 发布预约（维护时间）
+
+每个值班组（on-call group）预先配置：
+
+- **值班窗口**：一段或多段 UTC 时间。可以是具体的一次性 ISO 区间，也可以按星期几 + `HH:MM` 的每周周期窗口（结束时间早于开始时间表示跨夜）。
+- **预约并发上限** `max_concurrent_reservations`：该组在任意一分钟内最多能有多少份有效预约。
+- **实际运行上限** `max_concurrent_runs`：该组在任意一分钟内最多能有多少个真正运行中的批次。默认等于预约上限。
+
+创建批次时通过 `oncall_group` 指定值班组；指定后该批次成为**必须预约才能执行**的批次。不指定值班组的批次照旧直接运行，不受影响。
+
+预约规则：
+
+1. 请求给出**可接受起止**（`start`/`end`，UTC 整分钟，含起点、不含终点）和**预计用时**（`duration_minutes`，也接受 `duration: "PT90M"` / `"1h30m"`、`duration_seconds`）。
+2. 服务从**不早于服务端当前分钟**的时刻中选取**最早可用**的一段；整段必须落在请求范围之内，并且完整落在该组的**同一个值班窗口**内。
+3. 预约覆盖该批次的**全部资源**：
+   - 同一资源不能被重叠的有效预约占用，即使来自不同值班组；
+   - 同一组在任一分钟内的有效预约数不能超过该组预约上限。
+4. 预约成功即写入日历；所有写入在 `BEGIN IMMEDIATE` 事务内完成，并发请求不会拿到冲突预约。
+5. 每个批次最多一份有效预约（`ACTIVE` 或 `CONSUMED`）。未结束且尚未成功领取的批次可以预约 / 改约 / 取消：
+   - 改约在同一事务内完成，失败时原预约保持不变（旧版本标记 `SUPERSEDED`，新版本另起一行）；
+   - 若同一批次已有过成功领取，则不能再改约或取消。
+6. 预约本身**不占用原有运行资源锁**（`resource_locks`）；正向领取时仍会校验资源锁。
+
+执行规则：
+
+1. 受预约约束的批次只有在自己预约时段内才能拿到**新的正向领取**；第一次成功领取会同时占用一个该组的**实际运行名额**，预约状态从 `ACTIVE` 变为 `CONSUMED`。
+2. 到预约结束后不再发新的正向领取；未结束的批次仍占实际名额。即使后续预约已经到点，也不能因此突破值班组的实际运行上限（返回 `GROUP_RUN_LIMIT_REACHED`）。
+3. 回报、终止、补偿、人工处置**不受**预约时段限制。批次按原有规则结束后才释放实际名额，同时其预约不再占用日历（记为 `ENDED`）。
+4. 已排定的时段不会因前一批次超时而自动改动；后续预约保持原有时间。
+5. 预约、改约、取消和领取都使用同一套 SQLite 写事务，互相之间不会绕过上述规则。
+
+预约状态与展示状态（`GET /batches/{id}/reservation` 的 `current.state`）：
+
+| 字段 | 含义 |
+| --- | --- |
+| `ACTIVE` / `CONSUMED` | 有效预约（内部状态）；`CONSUMED` 表示已经开始执行 |
+| `SUPERSEDED` / `CANCELLED` / `EXPIRED` / `ENDED` | 改约、取消、到点未执行、批次结束后关闭 |
+| `BOOKED_NOT_STARTED` | 已订，未到开始时间 |
+| `BOOKED_IN_WINDOW` | 已订，已在时段内但未执行 |
+| `RESERVATION_EXPIRED` | 已订但到点仍未执行（未运行即过期） |
+| `RUNNING` | 已在预约时段内开始执行 |
+| `RUNNING_OVERDUE` | 已开始执行但已超过预约结束（超时未结束） |
+| `ENDED` / `CANCELLED` / `SUPERSEDED` | 批次结束 / 已取消 / 已改约 |
+
+```
+GET /batches/{id}/reservation
+```
+
+返回 `active`（有效预约）、`current`（最新一版，含 `state`）、`history`（所有版本）和 `run_slot`（实际运行名额）。
+`GET /reservations?group=...` 列出日历；`GET /oncall-groups/{g}/availability` 给出未来值班窗口和已订预约。
+`GET /time` 返回服务端当前 UTC 分钟，便于对齐时钟。
+
+模拟器（`/simulator/*`）在预约未开始、已结束或运行名额已满时不会失败退出，而是在返回体的 `blocked` 中说明原因。
+
+
 ## 主要 API
 
 核心批次、领取、回报、补偿、人工处置和资源接口同时提供根路径与 `/api/v1` 前缀；模拟器和审计事件目前挂在根路径。批次资源名也支持 `/release-batches/...` 别名。
@@ -112,6 +169,16 @@ pytest -q
 | `GET` | `/resources` | 当前占用中的资源 |
 | `GET` | `/resources?all=true` | 包含已释放的历史锁 |
 | `GET` | `/batches/{batch_id}/events` | 审计事件 |
+| `PUT`/`POST` | `/oncall-groups/{group}`、`/oncall-groups` | 配置值班组、值班窗口与并发上限 |
+| `GET` | `/oncall-groups`、`/oncall-groups/{group}` | 查看值班组配置与当前占用 |
+| `DELETE` | `/oncall-groups/{group}` | 删除未被使用的值班组 |
+| `GET` | `/oncall-groups/{group}/availability` | 未来值班窗口与已订预约 |
+| `POST` | `/batches/{batch_id}/reservation` | 预约维护时间 |
+| `GET` | `/batches/{batch_id}/reservation` | 当前/历史预约与实际运行名额 |
+| `PUT`/`PATCH` | `/batches/{batch_id}/reservation` | 改约（失败保留原预约） |
+| `DELETE` | `/batches/{batch_id}/reservation` | 取消预约 |
+| `GET` | `/reservations?group=...` | 按组列出日历 |
+| `GET` | `/time` | 服务端当前 UTC 分钟 |
 | `POST` | `/simulator/batches/{batch_id}/run-forward` | 本地模拟正向执行 |
 | `POST` | `/simulator/batches/{batch_id}/run-compensation` | 本地模拟补偿 |
 | `POST` | `/simulator/batches/{batch_id}/run-all` | 正向+补偿一站式模拟 |
@@ -119,6 +186,76 @@ pytest -q
 请求字段兼容多种常见命名，例如 `batch_id`/`id`、`resource`/`resource_name`、`prerequisites`/`depends_on`、`supports_compensation`/`compensatable`、`status`/`outcome`。
 
 ## 示例
+
+### 0. 配置值班组并预约
+
+```bash
+# 每周一 09:00-11:00 UTC，最多 2 份预约、同时最多 1 个批次实际运行
+curl -sS -X PUT http://localhost:8080/oncall-groups/payments-oncall \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "max_concurrent_reservations": 2,
+    "max_concurrent_runs": 1,
+    "duty_windows": [
+      {"days": ["monday"], "start": "09:00", "end": "11:00"}
+    ]
+  }'
+```
+
+也可以使用一次性窗口：
+
+```json
+{"start": "2026-11-30T09:00:00Z", "end": "2026-11-30T12:00:00Z"}
+```
+
+创建必须预约的批次（`oncall_group` 必须已配置）：
+
+```bash
+curl -sS -X POST http://localhost:8080/batches \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "id": "release-43",
+    "name": "payments release",
+    "oncall_group": "payments-oncall",
+    "operations": [
+      {"name": "db-migration", "resource_name": "postgres-main", "compensatable": true},
+      {"name": "deploy-api", "resource_name": "api-cluster", "depends_on": ["db-migration"]}
+    ]
+  }'
+```
+
+预约最早可用时段：
+
+```bash
+curl -sS -X POST http://localhost:8080/batches/release-43/reservation \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "start": "2026-11-30T00:00:00Z",
+    "end": "2026-11-30T23:59:00Z",
+    "duration_minutes": 45
+  }'
+```
+
+若落在 09:00 起的时间窗口内，返回（节选）：
+
+```json
+{
+  "reservation": {
+    "booked_start": "2026-11-30T09:00:00Z",
+    "booked_end": "2026-11-30T09:45:00Z",
+    "status": "ACTIVE",
+    "state": "BOOKED_NOT_STARTED",
+    "resources": ["api-cluster", "postgres-main"]
+  }
+}
+```
+
+到点后才能领取正向操作；时段外的领取会返回 `RESERVATION_NOT_STARTED` / `RESERVATION_WINDOW_ENDED`。改约失败（`409 NO_AVAILABLE_WINDOW`）时原预约保持不变；查询日历与实际状态：
+
+```bash
+curl -sS http://localhost:8080/batches/release-43/reservation
+curl -sS http://localhost:8080/reservations?group=payments-oncall
+```
 
 ### 1. 创建 DAG 批次
 
@@ -256,5 +393,8 @@ curl -sS -X POST \
 
 - 所有状态变更使用 SQLite `BEGIN IMMEDIATE` 事务。
 - `resource_locks` 上有部分唯一索引：同一资源至多存在一行 `released_at IS NULL`。
+- 预约表 `batch_reservations` 每个版本独立一行；部分唯一索引保证每个批次至多一行 `status IN ('ACTIVE')`。冲突检查在 `BEGIN IMMEDIATE` 事务内按分钟区间计算，跨进程安全。
+- `run_slots` 记录每个批次的实际运行名额；部分唯一索引保证每批次至多一个未释放名额。
 - 服务可以多进程访问同一个 SQLite 文件；写事务和 `busy_timeout` 负责串行化。
 - 批次关闭后锁释放，但锁历史和事件保留，便于审计“谁在何时接受了残留”。
+- 预约时间全部按 UTC 整分钟计算，区间为 `[start, end)`；服务内部用 Unix 分钟整数运算。

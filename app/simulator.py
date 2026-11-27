@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from .models import ClaimRequest, ReportRequest, SimulatorRunRequest
-from .service import ReleaseService
+from .service import ApiError, ReleaseService
 
 
 def _outcome_for(name: str, outcomes: dict[str, str]) -> str:
@@ -32,6 +32,7 @@ def run_forward(
 ) -> dict[str, Any]:
     req = req or SimulatorRunRequest()
     steps: list[dict[str, Any]] = []
+    blocked: Optional[dict[str, Any]] = None
 
     for _ in range(req.max_steps):
         batch = service.get_batch(batch_ref)
@@ -39,13 +40,47 @@ def run_forward(
             break
         candidate = next((op for op in batch["operations"] if op["can_claim_forward"]), None)
         if candidate is None:
+            # A DAG-ready operation may still be blocked purely by its
+            # reservation.  Surface that instead of silently doing nothing.
+            ready = next(
+                (
+                    op
+                    for op in batch["operations"]
+                    if op["forward_status"] == "PENDING"
+                    and all(
+                        next(
+                            d for d in batch["operations"] if d["name"] == dep
+                        )["forward_status"]
+                        == "SUCCEEDED"
+                        for dep in op["depends_on"]
+                    )
+                ),
+                None,
+            )
+            if ready is not None:
+                blocked = service.forward_claim_blocker(batch_ref, ready["name"])
+                if blocked is not None:
+                    break
             break
 
-        claim = service.claim_forward(
-            batch_ref,
-            candidate["name"],
-            ClaimRequest(executor_ref=req.actor),
-        )
+        try:
+            claim = service.claim_forward(
+                batch_ref,
+                candidate["name"],
+                ClaimRequest(executor_ref=req.actor),
+            )
+        except ApiError as exc:
+            if exc.code in {
+                "RESERVATION_REQUIRED",
+                "RESERVATION_NOT_STARTED",
+                "RESERVATION_WINDOW_ENDED",
+                "GROUP_RUN_LIMIT_REACHED",
+                "RESERVATION_CONFLICT",
+            }:
+                # Reservation-bound work simply waits; this is not a failure.
+                blocked = {"code": exc.code, "message": exc.message, "details": exc.details}
+                break
+            raise
         attempt_id = claim["attempt_id"]
         outcome = _outcome_for(candidate["name"], req.outcomes)
         report = service.report_forward(
@@ -68,7 +103,10 @@ def run_forward(
         op["forward_status"] == "SUCCEEDED" for op in final["operations"]
     ):
         final = service.complete(batch_ref, requested_by=req.actor)
-    return {"steps": steps, "batch": final}
+    result: dict[str, Any] = {"steps": steps, "batch": final}
+    if blocked is not None:
+        result["blocked"] = blocked
+    return result
 
 
 def run_compensation(
@@ -137,8 +175,13 @@ def run_all(
 ) -> dict[str, Any]:
     forward = run_forward(service, batch_ref, req)
     compensation = run_compensation(service, batch_ref, req)
-    return {
+    result: dict[str, Any] = {
         "forward_steps": forward["steps"],
         "compensation_steps": compensation["steps"],
         "batch": compensation["batch"],
     }
+    if "blocked" in forward:
+        # Compensation/reporting/termination are never limited by the booked
+        # window; only the missing positive claims are reported as blocked.
+        result["blocked"] = forward["blocked"]
+    return result

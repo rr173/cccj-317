@@ -6,18 +6,32 @@ import json
 import re
 import sqlite3
 import uuid
+from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from .db import connect, init_db, resolve_database_path
 from .models import (
     AcceptResidualRequest,
     BatchCreate,
     ClaimRequest,
+    DutyWindowSpec,
     ManualActionRequest,
+    OncallGroupConfig,
     ReportRequest,
+    ReservationCreate,
+    ReservationUpdate,
     TerminateRequest,
+)
+from .scheduling import (
+    TimeParseError,
+    duration_minutes,
+    duration_seconds,
+    find_earliest_slot,
+    minute_iso,
+    now_minute,
+    utc_minute,
 )
 
 # Batch states
@@ -50,7 +64,65 @@ COMP_UNSUPPORTED = "UNSUPPORTED"
 CLEAN_RESTORATION_STATES = {COMP_SUCCEEDED, COMP_MANUAL_RESTORED}
 SETTLED_SUCCESS_STATES = CLEAN_RESTORATION_STATES | {COMP_RESIDUAL_ACCEPTED}
 
+# Reservation states
+RES_ACTIVE = "ACTIVE"          # booked, not yet claimed
+RES_CONSUMED = "CONSUMED"      # booked and a run slot was taken; still a valid booking
+RES_SUPERSEDED = "SUPERSEDED"  # replaced by a rebooking
+RES_CANCELLED = "CANCELLED"    # operator cancelled before any claim
+RES_EXPIRED = "EXPIRED"        # window passed without a successful claim
+RES_ENDED = "ENDED"            # batch ended before the booked window passed
+# Only ACTIVE/CONSUMED entries occupy the calendar; the others describe how a
+# booking ended and remain available as history.
+RESERVATION_BLOCKING_STATES = (RES_ACTIVE, RES_CONSUMED)
+
+# Reservation display states (what an operator sees, independent of where the
+# batch is in its lifecycle):
+#   BOOKED_NOT_STARTED   booked, before the window starts
+#   BOOKED_IN_WINDOW     booked, inside the window but no claim yet
+#   RESERVATION_EXPIRED  window passed without any successful claim
+#   RUNNING              running inside its booked window
+#   RUNNING_OVERDUE      running after the booked window ended
+#   ENDED / CANCELLED / SUPERSEDED
+RS_BOOKED_NOT_STARTED = "BOOKED_NOT_STARTED"
+RS_BOOKED_IN_WINDOW = "BOOKED_IN_WINDOW"
+RS_RESERVATION_EXPIRED = "RESERVATION_EXPIRED"
+RS_RUNNING = "RUNNING"
+RS_RUNNING_OVERDUE = "RUNNING_OVERDUE"
+RS_ENDED = "ENDED"
+RS_CANCELLED = "CANCELLED"
+RS_SUPERSEDED = "SUPERSEDED"
+
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]+\Z")
+
+WEEKDAY_NAMES = {
+    "monday": 0,
+    "mon": 0,
+    "tuesday": 1,
+    "tue": 1,
+    "tues": 1,
+    "wednesday": 2,
+    "wed": 2,
+    "thursday": 3,
+    "thu": 3,
+    "thur": 3,
+    "thurs": 3,
+    "friday": 4,
+    "fri": 4,
+    "saturday": 5,
+    "sat": 5,
+    "sunday": 6,
+    "sun": 6,
+}
+
+WEEKDAY_CANONICAL = [
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+]
 
 
 class ApiError(Exception):
@@ -172,8 +244,15 @@ def parse_compensation_outcome(req: ReportRequest) -> str:
 
 
 class ReleaseService:
-    def __init__(self, db_path: Optional[str] = ":memory:") -> None:
+    def __init__(
+        self,
+        db_path: Optional[str] = ":memory:",
+        clock: Optional[Callable[[], datetime]] = None,
+        timezone_name: str = "UTC",
+    ) -> None:
         self.db_path = resolve_database_path(db_path)
+        self._clock = clock
+        self.timezone_name = timezone_name
         self._memory_dsn: Optional[str] = None
         self._memory_keeper: Optional[sqlite3.Connection] = None
         if db_path == ":memory:":
@@ -226,6 +305,31 @@ class ReleaseService:
             raise
         finally:
             conn.close()
+
+    def _now(self) -> datetime:
+        if self._clock is not None:
+            value = self._clock()
+        else:
+            value = datetime.now(timezone.utc)
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+    def _now_iso(self) -> str:
+        return self._now().isoformat()
+
+    def _now_minute(self) -> int:
+        return now_minute(self._now())
+
+    def current_time(self) -> dict[str, Any]:
+        current = self._now()
+        return {
+            "now": current.isoformat(),
+            "now_iso": current.isoformat(),
+            "now_minute": now_minute(current),
+            "now_minute_iso": minute_iso(now_minute(current)),
+            "timezone": self.timezone_name,
+        }
 
     # ------------------------------------------------------------------
     # Batch creation and lookup
@@ -312,14 +416,31 @@ class ReleaseService:
             if existing:
                 raise ApiError(409, "BATCH_EXISTS", f"Batch {batch_id!r} already exists.")
 
-            ts = now_iso()
+            if spec.oncall_group:
+                self._group_row(conn, spec.oncall_group)
+                if not spec.operations:
+                    raise ApiError(
+                        422,
+                        "RESERVATION_BATCH_REQUIRES_OPERATIONS",
+                        "A reservation-bound batch needs at least one operation/resource.",
+                    )
+
+            ts = self._now_iso()
             conn.execute(
                 """
                 INSERT INTO batches
-                  (id, name, status, auto_complete, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                  (id, name, status, auto_complete, oncall_group, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (batch_id, spec.name, ACTIVE, 1 if spec.auto_complete else 0, ts, ts),
+                (
+                    batch_id,
+                    spec.name,
+                    ACTIVE,
+                    1 if spec.auto_complete else 0,
+                    spec.oncall_group,
+                    ts,
+                    ts,
+                ),
             )
 
             op_ids: dict[str, str] = {}
@@ -375,6 +496,8 @@ class ReleaseService:
             conn.close()
 
     def get_batch(self, batch_ref: str) -> dict[str, Any]:
+        # Read-only: expiry is reflected lazily by display state and persisted
+        # by the next write (claim/report/reservation query).
         conn = self._connect()
         try:
             batch = self._get_batch_row(conn, batch_ref)
@@ -445,6 +568,1373 @@ class ReleaseService:
             conn.close()
 
     # ------------------------------------------------------------------
+    # On-call groups and duty windows
+    # ------------------------------------------------------------------
+
+    def _group_row(
+        self, conn: sqlite3.Connection, name: str, required: bool = True
+    ) -> Optional[sqlite3.Row]:
+        row = conn.execute(
+            "SELECT * FROM oncall_groups WHERE name = ?", (name,)
+        ).fetchone()
+        if row is None and required:
+            raise ApiError(
+                404,
+                "ONCALL_GROUP_NOT_FOUND",
+                f"On-call group {name!r} is not configured.",
+                {"oncall_group": name},
+            )
+        return row
+
+    def configure_oncall_group(
+        self, name: str, cfg: OncallGroupConfig
+    ) -> dict[str, Any]:
+        group_name = (cfg.name or name or "").strip()
+        if not group_name:
+            raise ApiError(422, "INVALID_ONCALL_GROUP", "On-call group name is required.")
+        if "/" in group_name or len(group_name) > 128:
+            raise ApiError(
+                422, "INVALID_ONCALL_GROUP", "On-call group name must be path-safe."
+            )
+        windows = list(cfg.duty_windows or [])
+        parsed_windows = [self._parse_duty_window(w) for w in windows]
+
+        with self.transaction() as conn:
+            existing = self._group_row(conn, group_name, required=False)
+            if existing is None and not parsed_windows:
+                raise ApiError(
+                    422,
+                    "DUTY_WINDOWS_REQUIRED",
+                    "A new on-call group needs at least one duty window.",
+                )
+            if existing is None:
+                reservation_limit = (
+                    cfg.max_concurrent_reservations
+                    if cfg.max_concurrent_reservations is not None
+                    else 1
+                )
+                run_limit = (
+                    cfg.max_concurrent_runs
+                    if cfg.max_concurrent_runs is not None
+                    else reservation_limit
+                )
+            else:
+                reservation_limit = (
+                    cfg.max_concurrent_reservations
+                    if cfg.max_concurrent_reservations is not None
+                    else existing["max_concurrent_reservations"]
+                )
+                run_limit = (
+                    cfg.max_concurrent_runs
+                    if cfg.max_concurrent_runs is not None
+                    else existing["max_concurrent_runs"]
+                )
+
+            ts = self._now_iso()
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO oncall_groups
+                      (name, max_concurrent_reservations, max_concurrent_runs,
+                       created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (group_name, reservation_limit, run_limit, ts, ts),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE oncall_groups
+                       SET max_concurrent_reservations = ?, max_concurrent_runs = ?,
+                           updated_at = ?
+                     WHERE name = ?
+                    """,
+                    (reservation_limit, run_limit, ts, group_name),
+                )
+
+            if cfg.duty_windows is not None:
+                # PUT semantics: a supplied schedule replaces the previous one,
+                # so repeating the same PUT is idempotent.  Omitting the field
+                # leaves the existing schedule untouched.
+                conn.execute(
+                    "DELETE FROM duty_windows WHERE group_name = ?", (group_name,)
+                )
+                for window in parsed_windows:
+                    self._insert_duty_window(conn, group_name, window, ts)
+
+            return self._group_detail(conn, group_name)
+
+    def list_oncall_groups(self) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT name FROM oncall_groups ORDER BY name"
+            ).fetchall()
+            return [self._group_detail(conn, row["name"]) for row in rows]
+        finally:
+            conn.close()
+
+    def get_oncall_group(self, name: str) -> dict[str, Any]:
+        conn = self._connect()
+        try:
+            self._group_row(conn, name)
+            return self._group_detail(conn, name)
+        finally:
+            conn.close()
+
+    def delete_oncall_group(self, name: str) -> dict[str, Any]:
+        with self.transaction() as conn:
+            self._group_row(conn, name)
+            active = conn.execute(
+                "SELECT COUNT(*) AS n FROM batch_reservations "
+                "WHERE oncall_group = ? AND status = 'ACTIVE'",
+                (name,),
+            ).fetchone()["n"]
+            if active:
+                raise ApiError(
+                    409,
+                    "ONCALL_GROUP_IN_USE",
+                    "Cancel or let active reservations end before deleting the group.",
+                    {"active_reservations": active},
+                )
+            bound = conn.execute(
+                "SELECT COUNT(*) AS n FROM batches WHERE oncall_group = ?", (name,)
+            ).fetchone()["n"]
+            if bound:
+                raise ApiError(
+                    409,
+                    "ONCALL_GROUP_IN_USE",
+                    "Batches are bound to this group; they must remain reservable.",
+                    {"batches": bound},
+                )
+            conn.execute("DELETE FROM oncall_groups WHERE name = ?", (name,))
+            return {"deleted": name}
+
+    def _parse_duty_window(self, spec: DutyWindowSpec) -> dict[str, Any]:
+        if spec.start is None or spec.end is None:
+            raise ApiError(
+                422,
+                "INVALID_DUTY_WINDOW",
+                "Each duty window needs a start and an end.",
+            )
+        iso_like = not self._looks_like_clock(spec.start) or not self._looks_like_clock(
+            spec.end
+        )
+        if iso_like and not spec.days:
+            try:
+                start = utc_minute(spec.start, "window.start")
+                end = utc_minute(spec.end, "window.end")
+            except TimeParseError as exc:
+                raise ApiError(422, "INVALID_DUTY_WINDOW", str(exc)) from exc
+            if end <= start:
+                raise ApiError(
+                    422,
+                    "INVALID_DUTY_WINDOW",
+                    "A duty window must end after it starts.",
+                    {"start": minute_iso(start), "end": minute_iso(end)},
+                )
+            return {"kind": "ONCE", "start_at": start, "end_at": end}
+
+        start_clock = self._parse_clock(spec.start, "window.start")
+        end_clock = self._parse_clock(spec.end, "window.end")
+        days = self._parse_weekdays(spec.days)
+        if not days:
+            raise ApiError(
+                422,
+                "INVALID_DUTY_WINDOW",
+                "A recurring duty window needs at least one weekday.",
+            )
+        if end_clock == start_clock:
+            end_clock = start_clock + 24 * 60
+        elif end_clock < start_clock:
+            # 22:00-02:00 crosses midnight into the following day.
+            end_clock += 24 * 60
+        return {
+            "kind": "WEEKLY",
+            "weekdays": days,
+            "start_clock": start_clock,
+            "end_clock": end_clock,
+        }
+
+    @staticmethod
+    def _looks_like_clock(value: Any) -> bool:
+        if isinstance(value, str):
+            return bool(re.fullmatch(r"\d{1,2}:\d{2}", value.strip()))
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    def _parse_clock(self, value: Any, field: str) -> int:
+        if isinstance(value, int) and not isinstance(value, bool):
+            if 0 <= value < 24 * 60:
+                return value
+            raise ApiError(422, "INVALID_DUTY_WINDOW", f"{field} must be within a day.")
+        if not isinstance(value, str):
+            raise ApiError(422, "INVALID_DUTY_WINDOW", f"{field} must be HH:MM or minutes.")
+        match = re.fullmatch(r"\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*", value)
+        if not match:
+            raise ApiError(422, "INVALID_DUTY_WINDOW", f"{field} must be HH:MM.")
+        hours, minutes = int(match.group(1)), int(match.group(2))
+        seconds = int(match.group(3) or 0)
+        if hours > 23 or minutes > 59 or seconds > 59:
+            raise ApiError(422, "INVALID_DUTY_WINDOW", f"{field} is out of range.")
+        total = hours * 60 + minutes
+        if seconds:
+            total += 1  # never under-book a partial minute
+        return total
+
+    def _parse_weekdays(self, days: Iterable[Any]) -> list[int]:
+        parsed: set[int] = set()
+        for day in days:
+            if isinstance(day, int) and not isinstance(day, bool):
+                if 0 <= day <= 6:
+                    parsed.add(day)
+                elif 7 <= day <= 24:  # 1=Monday..7=Sunday ISO style
+                    parsed.add((day - 1) % 7)
+                else:
+                    raise ApiError(422, "INVALID_DUTY_WINDOW", f"Invalid weekday {day!r}.")
+                continue
+            if not isinstance(day, str):
+                raise ApiError(422, "INVALID_DUTY_WINDOW", f"Invalid weekday {day!r}.")
+            key = day.strip().lower()
+            if key.isdigit():
+                parsed.update(self._parse_weekdays([int(key)]))
+            elif key in WEEKDAY_NAMES:
+                parsed.add(WEEKDAY_NAMES[key])
+            else:
+                raise ApiError(422, "INVALID_DUTY_WINDOW", f"Invalid weekday {day!r}.")
+        return sorted(parsed)
+
+    def _insert_duty_window(
+        self, conn: sqlite3.Connection, group_name: str, window: dict[str, Any], ts: str
+    ) -> None:
+        if window["kind"] == "ONCE":
+            conn.execute(
+                """
+                INSERT INTO duty_windows
+                  (group_name, kind, start_at, end_at, created_at)
+                VALUES (?, 'ONCE', ?, ?, ?)
+                """,
+                (group_name, window["start_at"], window["end_at"], ts),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO duty_windows
+                  (group_name, kind, weekdays, start_clock, end_clock, created_at)
+                VALUES (?, 'WEEKLY', ?, ?, ?, ?)
+                """,
+                (
+                    group_name,
+                    json.dumps(window["weekdays"]),
+                    window["start_clock"],
+                    window["end_clock"],
+                    ts,
+                ),
+            )
+
+    def _group_detail(self, conn: sqlite3.Connection, name: str) -> dict[str, Any]:
+        group = self._group_row(conn, name)
+        windows = []
+        for row in conn.execute(
+            "SELECT * FROM duty_windows WHERE group_name = ? ORDER BY id", (name,)
+        ).fetchall():
+            item: dict[str, Any] = {"kind": row["kind"]}
+            if row["kind"] == "ONCE":
+                item.update(
+                    {
+                        "start": minute_iso(row["start_at"]),
+                        "end": minute_iso(row["end_at"]),
+                        "start_minute": row["start_at"],
+                        "end_minute": row["end_at"],
+                    }
+                )
+            else:
+                weekdays = json.loads(row["weekdays"] or "[]")
+                item.update(
+                    {
+                        "weekdays": weekdays,
+                        "weekday_names": [
+                            WEEKDAY_CANONICAL[d] for d in weekdays if 0 <= d <= 6
+                        ],
+                        "start_clock": self._clock_text(row["start_clock"]),
+                        "end_clock": self._clock_text(row["end_clock"] % (24 * 60)),
+                        "overnight": row["end_clock"] > 24 * 60,
+                    }
+                )
+            windows.append(item)
+
+        active = conn.execute(
+            "SELECT COUNT(*) AS n FROM batch_reservations "
+            "WHERE oncall_group = ? AND status = 'ACTIVE'",
+            (name,),
+        ).fetchone()["n"]
+        running = conn.execute(
+            "SELECT COUNT(*) AS n FROM run_slots "
+            "WHERE oncall_group = ? AND released_at IS NULL",
+            (name,),
+        ).fetchone()["n"]
+        return {
+            "name": group["name"],
+            "oncall_group": group["name"],
+            "duty_windows": windows,
+            "max_concurrent_reservations": group["max_concurrent_reservations"],
+            "reservation_limit": group["max_concurrent_reservations"],
+            "max_concurrent_runs": group["max_concurrent_runs"],
+            "run_limit": group["max_concurrent_runs"],
+            "active_reservations": active,
+            "running_batches": running,
+            "created_at": group["created_at"],
+            "updated_at": group["updated_at"],
+        }
+
+    @staticmethod
+    def _clock_text(minutes: int) -> str:
+        return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+    # ------------------------------------------------------------------
+    # Reservation calendar
+    # ------------------------------------------------------------------
+
+    def _expand_windows(
+        self, conn: sqlite3.Connection, group_name: str, range_start: int, range_end: int
+    ) -> list[tuple[int, int]]:
+        """Expand the group's duty windows into concrete intervals in range."""
+
+        if range_end <= range_start:
+            return []
+        intervals: list[tuple[int, int]] = []
+        for row in conn.execute(
+            "SELECT * FROM duty_windows WHERE group_name = ? ORDER BY id", (group_name,)
+        ).fetchall():
+            if row["kind"] == "ONCE":
+                start = max(row["start_at"], range_start)
+                end = min(row["end_at"], range_end)
+                if start < end:
+                    intervals.append((start, end))
+                continue
+
+            weekdays = set(json.loads(row["weekdays"] or "[]"))
+            length = row["end_clock"] - row["start_clock"]
+            if length <= 0:
+                length += 24 * 60
+            first_day = range_start // (24 * 60) - 1
+            last_day = (range_end - 1) // (24 * 60)
+            for day in range(first_day, last_day + 1):
+                weekday = datetime.fromtimestamp(
+                    day * 24 * 60 * 60, timezone.utc
+                ).weekday()
+                if weekday not in weekdays:
+                    continue
+                start = day * 24 * 60 + row["start_clock"]
+                end = start + length
+                start = max(start, range_start)
+                end = min(end, range_end)
+                if start < end:
+                    intervals.append((start, end))
+        return sorted(set(intervals))
+
+    def _active_reservation_row(
+        self, conn: sqlite3.Connection, batch_id: str
+    ) -> Optional[sqlite3.Row]:
+        return conn.execute(
+            "SELECT * FROM batch_reservations WHERE batch_id = ? AND status = 'ACTIVE'",
+            (batch_id,),
+        ).fetchone()
+
+    def _latest_reservation_row(
+        self, conn: sqlite3.Connection, batch_id: str
+    ) -> Optional[sqlite3.Row]:
+        return conn.execute(
+            "SELECT * FROM batch_reservations WHERE batch_id = ? "
+            "ORDER BY version DESC LIMIT 1",
+            (batch_id,),
+        ).fetchone()
+
+    def _reservation_resources(
+        self, conn: sqlite3.Connection, reservation_id: str
+    ) -> list[str]:
+        return [
+            row["resource_name"]
+            for row in conn.execute(
+                "SELECT resource_name FROM reservation_resources "
+                "WHERE reservation_id = ? ORDER BY resource_name",
+                (reservation_id,),
+            ).fetchall()
+        ]
+
+    def _batch_resources(self, conn: sqlite3.Connection, batch_id: str) -> list[str]:
+        return [
+            row["resource_name"]
+            for row in conn.execute(
+                "SELECT resource_name FROM operations WHERE batch_id = ? "
+                "ORDER BY position",
+                (batch_id,),
+            ).fetchall()
+        ]
+
+    def _expire_reservations(
+        self, conn: sqlite3.Connection, now_minute_value: int, ts: str
+    ) -> list[str]:
+        """Mark EXPIRED only bookings that passed without a successful claim.
+
+        A booking whose first claim already happened is CONSUMED; its booked
+        interval still bounds new positive claims and drives display state, so
+        it is never turned into EXPIRED here.
+        """
+
+        rows = conn.execute(
+            "SELECT * FROM batch_reservations "
+            "WHERE status = 'ACTIVE' AND end_at <= ?",
+            (now_minute_value,),
+        ).fetchall()
+        batch_ids: list[str] = []
+        for row in rows:
+            if conn.execute(
+                "SELECT 1 FROM run_slots WHERE reservation_id = ?", (row["id"],)
+            ).fetchone():
+                continue
+            conn.execute(
+                """
+                UPDATE batch_reservations
+                   SET status = ?, ended_at = ?, ended_reason = ?, updated_at = ?
+                 WHERE id = ? AND status = 'ACTIVE'
+                """,
+                (RES_EXPIRED, ts, "reservation_window_ended", ts, row["id"]),
+            )
+            batch_ids.append(row["batch_id"])
+            self._event(
+                conn,
+                row["batch_id"],
+                None,
+                "reservation_expired",
+                {
+                    "reservation_id": row["id"],
+                    "oncall_group": row["oncall_group"],
+                    "booked_start": row["start_iso"],
+                    "booked_end": row["end_iso"],
+                },
+            )
+        return batch_ids
+
+    def _finish_reservation(
+        self,
+        conn: sqlite3.Connection,
+        batch_id: str,
+        status: str,
+        reason: str,
+        ts: str,
+    ) -> Optional[sqlite3.Row]:
+        active = self._active_reservation_row(conn, batch_id)
+        if active is None:
+            return None
+        conn.execute(
+            """
+            UPDATE batch_reservations
+               SET status = ?, ended_at = ?, ended_reason = ?, updated_at = ?
+             WHERE id = ? AND status = 'ACTIVE'
+            """,
+            (status, ts, reason, ts, active["id"]),
+        )
+        return active
+
+    def _reservation_required_error(
+        self,
+        code: str,
+        message: str,
+        batch: sqlite3.Row,
+        reservation: Optional[sqlite3.Row] = None,
+        now_minute_value: Optional[int] = None,
+    ) -> ApiError:
+        details: dict[str, Any] = {
+            "batch_id": batch["id"],
+            "oncall_group": batch["oncall_group"],
+        }
+        if now_minute_value is not None:
+            details["now"] = minute_iso(now_minute_value)
+        if reservation is not None:
+            details.update(
+                {
+                    "reservation_id": reservation["id"],
+                    "reservation_status": reservation["status"],
+                    "booked_start": reservation["start_iso"],
+                    "booked_end": reservation["end_iso"],
+                }
+            )
+        return ApiError(409, code, message, details)
+
+    def _parse_reservation_timing(
+        self,
+        req: ReservationCreate | ReservationUpdate,
+        *,
+        default_start: Optional[int] = None,
+        default_end: Optional[int] = None,
+        default_duration: Optional[int] = None,
+    ) -> tuple[int, int, int]:
+        start_minute = (
+            utc_minute(req.start, "start")
+            if req.start is not None
+            else default_start
+        )
+        end_minute = (
+            utc_minute(req.end, "end") if req.end is not None else default_end
+        )
+        if start_minute is None or end_minute is None:
+            raise ApiError(
+                422,
+                "MISSING_RESERVATION_RANGE",
+                "Provide both the acceptable start and end of the reservation range.",
+            )
+        if end_minute <= start_minute:
+            raise ApiError(
+                422,
+                "INVALID_RESERVATION_RANGE",
+                "The acceptable end must be after the acceptable start (minute precision).",
+                {"start": minute_iso(start_minute), "end": minute_iso(end_minute)},
+            )
+
+        duration: Optional[int] = None
+        if req.duration is not None:
+            duration = duration_minutes(req.duration, "duration")
+        elif req.duration_minutes is not None:
+            duration = duration_minutes(req.duration_minutes, "duration_minutes")
+        elif req.duration_seconds is not None:
+            duration = duration_seconds(req.duration_seconds, "duration_seconds")
+        if duration is None:
+            duration = default_duration
+        if duration is None:
+            raise ApiError(
+                422,
+                "MISSING_DURATION",
+                "Provide the expected duration (duration, duration_minutes or duration_seconds).",
+            )
+        return start_minute, end_minute, duration
+
+    def _find_reservation_slot(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        group_name: str,
+        requested_start: int,
+        requested_end: int,
+        duration: int,
+        resource_names: list[str],
+        exclude_reservation_id: Optional[str] = None,
+        now_minute_value: Optional[int] = None,
+    ) -> Optional[tuple[int, int, list[tuple[int, int]]]]:
+        group = self._group_row(conn, group_name)
+        earliest = self._now_minute() if now_minute_value is None else now_minute_value
+        windows = self._expand_windows(
+            conn, group_name, max(earliest, requested_start), requested_end
+        )
+
+        placeholders = ",".join("?" for _ in resource_names) or "''"
+        resource_rows = conn.execute(
+            f"""
+            SELECT r.start_at, r.end_at
+              FROM batch_reservations r
+              JOIN reservation_resources rr ON rr.reservation_id = r.id
+             WHERE r.status IN ('ACTIVE', 'CONSUMED')
+               AND rr.resource_name IN ({placeholders})
+               AND r.id != ?
+            """,
+            (*resource_names, exclude_reservation_id or ""),
+        ).fetchall()
+        resource_intervals = [(row["start_at"], row["end_at"]) for row in resource_rows]
+
+        group_rows = conn.execute(
+            """
+            SELECT start_at, end_at FROM batch_reservations
+             WHERE status IN ('ACTIVE', 'CONSUMED') AND oncall_group = ? AND id != ?
+            """,
+            (group_name, exclude_reservation_id or ""),
+        ).fetchall()
+        group_intervals = [(row["start_at"], row["end_at"]) for row in group_rows]
+
+        start = find_earliest_slot(
+            earliest=earliest,
+            request_start=requested_start,
+            request_end=requested_end,
+            duration=duration,
+            windows=windows,
+            resource_intervals=resource_intervals,
+            group_intervals=group_intervals,
+            group_limit=group["max_concurrent_reservations"],
+        )
+        if start is None:
+            return None
+        return start, start + duration, windows
+
+    def create_reservation(
+        self, batch_ref: str, req: Optional[ReservationCreate] = None
+    ) -> dict[str, Any]:
+        req = req or ReservationCreate()
+        with self.transaction() as conn:
+            ts = self._now_iso()
+            now_min = self._now_minute()
+            self._expire_reservations(conn, now_min, ts)
+
+            batch = self._get_batch_row(conn, batch_ref)
+            if not batch["oncall_group"]:
+                raise ApiError(
+                    409,
+                    "RESERVATION_NOT_REQUIRED",
+                    "This batch was created without an on-call group and runs without a reservation.",
+                    {"batch_id": batch["id"]},
+                )
+            if batch["status"] in TERMINAL_BATCH_STATUSES:
+                raise ApiError(
+                    409,
+                    "BATCH_ALREADY_ENDED",
+                    "A finished batch cannot be reserved.",
+                    {"batch_status": batch["status"]},
+                )
+            if req.oncall_group and req.oncall_group != batch["oncall_group"]:
+                raise ApiError(
+                    422,
+                    "ONCALL_GROUP_MISMATCH",
+                    "The reservation group must match the batch's configured on-call group.",
+                    {"batch_group": batch["oncall_group"], "requested": req.oncall_group},
+                )
+            existing = self._active_reservation_row(conn, batch["id"])
+            if existing is not None:
+                raise ApiError(
+                    409,
+                    "RESERVATION_EXISTS",
+                    "The batch already has a valid reservation; update or cancel it instead.",
+                    {
+                        "reservation_id": existing["id"],
+                        "booked_start": existing["start_iso"],
+                        "booked_end": existing["end_iso"],
+                    },
+                )
+            if conn.execute(
+                "SELECT 1 FROM run_slots WHERE batch_id = ? AND released_at IS NULL",
+                (batch["id"],),
+            ).fetchone():
+                raise ApiError(
+                    409,
+                    "BATCH_ALREADY_CLAIMED",
+                    "The batch already claimed execution; its reservation cannot be changed.",
+                )
+
+            try:
+                requested_start, requested_end, duration = self._parse_reservation_timing(req)
+            except TimeParseError as exc:
+                raise ApiError(422, "INVALID_RESERVATION_TIME", str(exc)) from exc
+
+            resources = self._batch_resources(conn, batch["id"])
+            slot = self._find_reservation_slot(
+                conn,
+                group_name=batch["oncall_group"],
+                requested_start=requested_start,
+                requested_end=requested_end,
+                duration=duration,
+                resource_names=resources,
+                now_minute_value=now_min,
+            )
+            if slot is None:
+                raise ApiError(
+                    409,
+                    "NO_AVAILABLE_WINDOW",
+                    "No contiguous slot of the requested duration fits the range, "
+                    "the group's duty windows and the existing calendar.",
+                    {
+                        "batch_id": batch["id"],
+                        "oncall_group": batch["oncall_group"],
+                        "requested_start": minute_iso(requested_start),
+                        "requested_end": minute_iso(requested_end),
+                        "duration_minutes": duration,
+                        "now": minute_iso(now_min),
+                        "resources": resources,
+                    },
+                )
+            start, end, windows = slot
+            next_version = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) + 1 AS v FROM batch_reservations "
+                "WHERE batch_id = ?",
+                (batch["id"],),
+            ).fetchone()["v"]
+            reservation = self._insert_reservation(
+                conn,
+                batch=batch,
+                req=req,
+                version=next_version,
+                requested_start=requested_start,
+                requested_end=requested_end,
+                duration=duration,
+                start=start,
+                end=end,
+                resources=resources,
+                ts=ts,
+            )
+            return {
+                "reservation": reservation,
+                "group": self._group_detail(conn, batch["oncall_group"]),
+                "batch": self._batch_detail(conn, batch["id"]),
+            }
+
+    def _insert_reservation(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        batch: sqlite3.Row,
+        req: ReservationCreate | ReservationUpdate,
+        version: int,
+        requested_start: int,
+        requested_end: int,
+        duration: int,
+        start: int,
+        end: int,
+        resources: list[str],
+        ts: str,
+    ) -> dict[str, Any]:
+        reservation_id = new_id("resv")
+        conn.execute(
+            """
+            INSERT INTO batch_reservations
+              (id, batch_id, oncall_group, status, version, requested_start,
+               requested_end, duration_minutes, start_at, end_at, start_iso,
+               end_iso, created_at, updated_at)
+            VALUES (?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                reservation_id,
+                batch["id"],
+                batch["oncall_group"],
+                version,
+                requested_start,
+                requested_end,
+                duration,
+                start,
+                end,
+                minute_iso(start),
+                minute_iso(end),
+                ts,
+                ts,
+            ),
+        )
+        for resource in resources:
+            conn.execute(
+                "INSERT INTO reservation_resources (reservation_id, resource_name) "
+                "VALUES (?, ?)",
+                (reservation_id, resource),
+            )
+        self._event(
+            conn,
+            batch["id"],
+            None,
+            "reservation_created" if version == 1 else "reservation_updated",
+            {
+                "reservation_id": reservation_id,
+                "oncall_group": batch["oncall_group"],
+                "version": version,
+                "booked_start": minute_iso(start),
+                "booked_end": minute_iso(end),
+                "duration_minutes": duration,
+                "resources": resources,
+            },
+        )
+        row = conn.execute(
+            "SELECT * FROM batch_reservations WHERE id = ?", (reservation_id,)
+        ).fetchone()
+        return self._reservation_detail(conn, row)
+
+    def update_reservation(
+        self, batch_ref: str, req: Optional[ReservationUpdate] = None
+    ) -> dict[str, Any]:
+        req = req or ReservationUpdate()
+        with self.transaction() as conn:
+            ts = self._now_iso()
+            now_min = self._now_minute()
+            self._expire_reservations(conn, now_min, ts)
+
+            batch = self._get_batch_row(conn, batch_ref)
+            if batch["status"] in TERMINAL_BATCH_STATUSES:
+                raise ApiError(
+                    409, "BATCH_ALREADY_ENDED", "A finished batch cannot be rebooked."
+                )
+            if conn.execute(
+                "SELECT 1 FROM run_slots WHERE batch_id = ? AND released_at IS NULL",
+                (batch["id"],),
+            ).fetchone():
+                raise ApiError(
+                    409,
+                    "BATCH_ALREADY_CLAIMED",
+                    "The batch already started running; its reservation cannot be changed.",
+                    {"batch_id": batch["id"]},
+                )
+            active = self._active_reservation_row(conn, batch["id"])
+            if active is None:
+                raise ApiError(
+                    409,
+                    "NO_ACTIVE_RESERVATION",
+                    "The batch has no valid reservation to update.",
+                    {"batch_id": batch["id"], "oncall_group": batch["oncall_group"]},
+                )
+            if req.oncall_group and req.oncall_group != batch["oncall_group"]:
+                raise ApiError(
+                    422,
+                    "ONCALL_GROUP_MISMATCH",
+                    "Changing the on-call group of an existing batch is not supported.",
+                    {"batch_group": batch["oncall_group"], "requested": req.oncall_group},
+                )
+
+            try:
+                requested_start, requested_end, duration = self._parse_reservation_timing(
+                    req,
+                    default_start=active["requested_start"],
+                    default_end=active["requested_end"],
+                    default_duration=active["duration_minutes"],
+                )
+            except TimeParseError as exc:
+                raise ApiError(422, "INVALID_RESERVATION_TIME", str(exc)) from exc
+
+            resources = self._batch_resources(conn, batch["id"])
+            slot = self._find_reservation_slot(
+                conn,
+                group_name=batch["oncall_group"],
+                requested_start=requested_start,
+                requested_end=requested_end,
+                duration=duration,
+                resource_names=resources,
+                exclude_reservation_id=active["id"],
+                now_minute_value=now_min,
+            )
+            if slot is None:
+                # Nothing has been written yet; the original booking is intact.
+                raise ApiError(
+                    409,
+                    "NO_AVAILABLE_WINDOW",
+                    "The requested change has no feasible slot; the existing reservation is unchanged.",
+                    {
+                        "reservation_id": active["id"],
+                        "current_booked_start": active["start_iso"],
+                        "current_booked_end": active["end_iso"],
+                        "requested_start": minute_iso(requested_start),
+                        "requested_end": minute_iso(requested_end),
+                        "duration_minutes": duration,
+                    },
+                )
+            start, end, _ = slot
+
+            # Mark the old version superseded and insert the new one in one
+            # transaction so a crash never leaves the batch double-booked.
+            conn.execute(
+                """
+                UPDATE batch_reservations
+                   SET status = ?, ended_at = ?, ended_reason = 'superseded', updated_at = ?
+                 WHERE id = ? AND status = 'ACTIVE'
+                """,
+                (RES_SUPERSEDED, ts, ts, active["id"]),
+            )
+            next_version = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) + 1 AS v FROM batch_reservations "
+                "WHERE batch_id = ?",
+                (batch["id"],),
+            ).fetchone()["v"]
+            reservation = self._insert_reservation(
+                conn,
+                batch=batch,
+                req=req,
+                version=next_version,
+                requested_start=requested_start,
+                requested_end=requested_end,
+                duration=duration,
+                start=start,
+                end=end,
+                resources=resources,
+                ts=ts,
+            )
+            self._event(
+                conn,
+                batch["id"],
+                None,
+                "reservation_moved",
+                {
+                    "previous_reservation_id": active["id"],
+                    "reservation_id": reservation["id"],
+                    "previous_booked_start": active["start_iso"],
+                    "previous_booked_end": active["end_iso"],
+                },
+            )
+            return {
+                "reservation": reservation,
+                "previous_reservation_id": active["id"],
+                "batch": self._batch_detail(conn, batch["id"]),
+            }
+
+    def cancel_reservation(self, batch_ref: str) -> dict[str, Any]:
+        with self.transaction() as conn:
+            ts = self._now_iso()
+            now_min = self._now_minute()
+            self._expire_reservations(conn, now_min, ts)
+            batch = self._get_batch_row(conn, batch_ref)
+            if conn.execute(
+                "SELECT 1 FROM run_slots WHERE batch_id = ? AND released_at IS NULL",
+                (batch["id"],),
+            ).fetchone():
+                raise ApiError(
+                    409,
+                    "BATCH_ALREADY_CLAIMED",
+                    "The batch already started running; its reservation cannot be cancelled.",
+                )
+            active = self._finish_reservation(
+                conn, batch["id"], RES_CANCELLED, "cancelled", ts
+            )
+            if active is None:
+                raise ApiError(
+                    409,
+                    "NO_ACTIVE_RESERVATION",
+                    "The batch has no valid reservation to cancel.",
+                    {"batch_id": batch["id"]},
+                )
+            self._event(
+                conn,
+                batch["id"],
+                None,
+                "reservation_cancelled",
+                {"reservation_id": active["id"], "version": active["version"]},
+            )
+            return {
+                "cancelled_reservation_id": active["id"],
+                "batch": self._batch_detail(conn, batch["id"]),
+            }
+
+    def get_reservation(self, batch_ref: str) -> dict[str, Any]:
+        with self.transaction() as conn:
+            self._expire_reservations(conn, self._now_minute(), self._now_iso())
+            batch = self._get_batch_row(conn, batch_ref)
+            rows = conn.execute(
+                "SELECT * FROM batch_reservations WHERE batch_id = ? "
+                "ORDER BY version ASC",
+                (batch["id"],),
+            ).fetchall()
+            return {
+                "batch_id": batch["id"],
+                "oncall_group": batch["oncall_group"],
+                "reservation_required": bool(batch["oncall_group"]),
+                "active": self._reservation_detail(conn, rows[-1])
+                if rows and rows[-1]["status"] == RES_ACTIVE
+                else None,
+                "current": self._reservation_detail(conn, rows[-1]) if rows else None,
+                "history": [self._reservation_detail(conn, row) for row in rows],
+                "run_slot": self._run_slot(conn, batch["id"]),
+                **self.current_time(),
+            }
+
+    def list_reservations(
+        self,
+        group: Optional[str] = None,
+        include_ended: bool = True,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        with self.transaction() as conn:
+            self._expire_reservations(conn, self._now_minute(), self._now_iso())
+            clauses = []
+            params: list[Any] = []
+            if group:
+                clauses.append("oncall_group = ?")
+                params.append(group)
+            if not include_ended:
+                clauses.append("status IN ('ACTIVE', 'CONSUMED')")
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            params.append(max(1, min(limit, 1000)))
+            rows = conn.execute(
+                f"SELECT * FROM batch_reservations {where} "
+                "ORDER BY start_at, batch_id LIMIT ?",
+                tuple(params),
+            ).fetchall()
+            return [self._reservation_detail(conn, row) for row in rows]
+
+    def _run_slot(
+        self, conn: sqlite3.Connection, batch_id: str
+    ) -> Optional[dict[str, Any]]:
+        row = conn.execute(
+            "SELECT * FROM run_slots WHERE batch_id = ? ORDER BY acquired_at DESC LIMIT 1",
+            (batch_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        item = _row_to_dict(row) or {}
+        item["active"] = row["released_at"] is None
+        item["occupied"] = row["released_at"] is None
+        return item
+
+    def _reservation_detail(
+        self, conn: sqlite3.Connection, row: sqlite3.Row
+    ) -> dict[str, Any]:
+        now_min = self._now_minute()
+        batch = self._get_batch_row(conn, row["batch_id"])
+        slot = self._run_slot(conn, row["batch_id"])
+        started = slot is not None
+        ended = batch["status"] in TERMINAL_BATCH_STATUSES
+
+        if row["status"] == RES_CANCELLED:
+            state = RS_CANCELLED
+        elif row["status"] == RES_SUPERSEDED:
+            state = RS_SUPERSEDED
+        elif ended:
+            state = RS_ENDED
+        elif started and now_min >= row["end_at"]:
+            state = RS_RUNNING_OVERDUE
+        elif started:
+            state = RS_RUNNING
+        elif row["status"] == RES_EXPIRED:
+            state = RS_RESERVATION_EXPIRED
+        elif row["status"] == RES_ACTIVE and now_min < row["start_at"]:
+            state = RS_BOOKED_NOT_STARTED
+        elif row["status"] == RES_ACTIVE and now_min < row["end_at"]:
+            state = RS_BOOKED_IN_WINDOW
+        elif row["status"] == RES_ACTIVE:
+            state = RS_RESERVATION_EXPIRED
+        elif row["status"] == RES_ENDED:
+            state = RS_ENDED
+        else:
+            state = row["status"]
+
+        # Operators want a stable lifecycle flag apart from the batch status.
+        bookable = (
+            row["status"] == RES_ACTIVE
+            and now_min < row["end_at"]
+            and not ended
+            and not started
+        )
+        in_window = row["start_at"] <= now_min < row["end_at"]
+        remaining = max(0, row["end_at"] - max(now_min, row["start_at"]))
+        # Computed rather than persisted: a read may happen before any write
+        # path has had a chance to persist the EXPIRED transition.
+        valid = row["status"] == RES_CONSUMED or (
+            row["status"] == RES_ACTIVE and now_min < row["end_at"] and not ended
+        )
+        return {
+            "id": row["id"],
+            "reservation_id": row["id"],
+            "batch_id": row["batch_id"],
+            "oncall_group": row["oncall_group"],
+            "status": row["status"],
+            "state": state,
+            "reservation_state": state,
+            "booked_not_run": (
+                row["status"] == RES_ACTIVE and not started and not ended
+            ),
+            "expired_without_run": row["status"] == RES_EXPIRED,
+            "running": started and not ended,
+            "running_past_window": started and not ended and now_min >= row["end_at"],
+            "finished": ended,
+            "version": row["version"],
+            "valid": valid,
+            "bookable": bookable,
+            "started": started,
+            "in_window_now": in_window,
+            "booked_start": row["start_iso"],
+            "booked_end": row["end_iso"],
+            "start": row["start_iso"],
+            "end": row["end_iso"],
+            "start_minute": row["start_at"],
+            "end_minute": row["end_at"],
+            "requested_start": minute_iso(row["requested_start"]),
+            "requested_end": minute_iso(row["requested_end"]),
+            "duration_minutes": row["duration_minutes"],
+            "remaining_minutes": remaining,
+            "resources": self._reservation_resources(conn, row["id"]),
+            "run_slot": slot,
+            "batch_status": batch["status"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "ended_at": row["ended_at"],
+            "ended_reason": row["ended_reason"],
+            **self.current_time(),
+        }
+
+    def group_availability(self, group: str, days: int = 7) -> dict[str, Any]:
+        with self.transaction() as conn:
+            self._expire_reservations(conn, self._now_minute(), self._now_iso())
+            detail = self._group_detail(conn, group)
+            now_min = self._now_minute()
+            horizon = now_min + max(1, min(days, 30)) * 24 * 60
+            windows = self._expand_windows(conn, group, now_min, horizon)
+            rows = conn.execute(
+                """
+                SELECT r.* FROM batch_reservations r
+                 WHERE r.oncall_group = ?
+                   AND (r.status = 'ACTIVE' OR r.status = 'CONSUMED')
+                   AND (
+                        r.end_at > ?
+                        OR EXISTS (SELECT 1 FROM run_slots s
+                                    WHERE s.reservation_id = r.id
+                                      AND s.released_at IS NULL)
+                   )
+                 ORDER BY r.start_at
+                """,
+                (group, now_min),
+            ).fetchall()
+            detail.update(
+                {
+                    "now": minute_iso(now_min),
+                    "now_minute": now_min,
+                    "horizon_minutes": horizon,
+                    "upcoming_duty_windows": [
+                        {"start": minute_iso(start), "end": minute_iso(end)}
+                        for start, end in windows
+                    ],
+                    "booked_reservations": [
+                        self._reservation_detail(conn, row) for row in rows
+                    ],
+                }
+            )
+            return detail
+
+    # ------------------------------------------------------------------
+    # Reservation enforcement during claims
+    # ------------------------------------------------------------------
+
+    def _reservation_gate(
+        self,
+        conn: sqlite3.Connection,
+        batch: sqlite3.Row,
+        op: sqlite3.Row,
+        ts: str,
+        now_min: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Validate the reservation and acquire the run slot on first claim.
+
+        Returns a small snapshot used in audit events.  Raises ApiError when a
+        reservation-bound batch tries to claim outside its booked window.
+        """
+
+        group_name = batch["oncall_group"]
+        now_min = self._now_minute() if now_min is None else now_min
+        self._expire_reservations(conn, now_min, ts)
+
+        reservation = self._latest_reservation_row(conn, batch["id"])
+        if reservation is None or reservation["status"] in {
+            RES_CANCELLED,
+            RES_SUPERSEDED,
+            RES_ENDED,
+        }:
+            raise self._reservation_required_error(
+                "RESERVATION_REQUIRED",
+                "This batch requires a valid reservation before its operations can be claimed.",
+                batch,
+                reservation,
+                now_min,
+            )
+        if reservation["status"] == RES_EXPIRED:
+            raise self._reservation_required_error(
+                "RESERVATION_EXPIRED",
+                "The booked window passed without a successful claim; rebook before claiming.",
+                batch,
+                reservation,
+                now_min,
+            )
+        if now_min < reservation["start_at"]:
+            raise self._reservation_required_error(
+                "RESERVATION_NOT_STARTED",
+                "The reserved maintenance window has not started yet.",
+                batch,
+                reservation,
+                now_min,
+            )
+        if now_min >= reservation["end_at"]:
+            raise self._reservation_required_error(
+                "RESERVATION_WINDOW_ENDED",
+                "The reservation window has ended; no new forward claim is allowed.",
+                batch,
+                reservation,
+                now_min,
+            )
+
+        slot = self._run_slot(conn, batch["id"])
+        if slot is not None and slot["active"]:
+            return {
+                "reservation_id": reservation["id"],
+                "reservation_status": reservation["status"],
+                "run_slot_id": slot["id"],
+                "run_slot_acquired": False,
+            }
+        if reservation["status"] not in RESERVATION_BLOCKING_STATES:
+            raise self._reservation_required_error(
+                "RESERVATION_REQUIRED",
+                "No valid reservation remains for this batch.",
+                batch,
+                reservation,
+                now_min,
+            )
+
+        # Defensive re-check: a valid booking covering any of this batch's
+        # resources must not overlap ours in the current minute.
+        resources = self._batch_resources(conn, batch["id"])
+        placeholders = ",".join("?" for _ in resources) or "''"
+        conflict = conn.execute(
+            f"""
+            SELECT r.*
+              FROM batch_reservations r
+              JOIN reservation_resources rr ON rr.reservation_id = r.id
+             WHERE r.status IN ('ACTIVE', 'CONSUMED') AND r.id != ?
+               AND rr.resource_name IN ({placeholders})
+               AND r.start_at < ? AND r.end_at > ?
+             LIMIT 1
+            """,
+            (reservation["id"], *resources, reservation["end_at"], reservation["start_at"]),
+        ).fetchone()
+        if conflict is not None:
+            raise ApiError(
+                409,
+                "RESERVATION_CONFLICT",
+                "Another valid reservation for the same resource overlaps this window.",
+                {
+                    "reservation_id": reservation["id"],
+                    "conflicting_reservation_id": conflict["id"],
+                    "resource_names": resources,
+                },
+            )
+
+        group = self._group_row(conn, group_name)
+        running = conn.execute(
+            "SELECT COUNT(*) AS n FROM run_slots "
+            "WHERE oncall_group = ? AND released_at IS NULL",
+            (group_name,),
+        ).fetchone()["n"]
+        # A batch whose booking has passed may still finish reporting, but it
+        # cannot take a first run slot once the group is at its actual run cap.
+        if running >= group["max_concurrent_runs"]:
+            raise ApiError(
+                409,
+                "GROUP_RUN_LIMIT_REACHED",
+                "The on-call group already uses all of its concurrent run slots.",
+                {
+                    "oncall_group": group_name,
+                    "max_concurrent_runs": group["max_concurrent_runs"],
+                    "running_batches": running,
+                    "reservation_id": reservation["id"],
+                },
+            )
+
+        slot_id = new_id("run")
+        conn.execute(
+            """
+            INSERT INTO run_slots
+              (id, batch_id, oncall_group, reservation_id, acquired_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (slot_id, batch["id"], group_name, reservation["id"], ts),
+        )
+        if reservation["status"] == RES_ACTIVE:
+            # The first successful claim turns the valid booking into
+            # CONSUMED; the booked interval keeps bounding further claims.
+            conn.execute(
+                """
+                UPDATE batch_reservations
+                   SET status = ?, updated_at = ?
+                 WHERE id = ? AND status = 'ACTIVE'
+                """,
+                (RES_CONSUMED, ts, reservation["id"]),
+            )
+        self._event(
+            conn,
+            batch["id"],
+            op["id"],
+            "run_slot_acquired",
+            {
+                "run_slot_id": slot_id,
+                "reservation_id": reservation["id"],
+                "oncall_group": group_name,
+                "max_concurrent_runs": group["max_concurrent_runs"],
+            },
+        )
+        return {
+            "reservation_id": reservation["id"],
+            "reservation_status": RES_CONSUMED,
+            "run_slot_id": slot_id,
+            "run_slot_acquired": True,
+        }
+
+    def _reservation_claim_blocker(
+        self, conn: sqlite3.Connection, batch: sqlite3.Row, now_min: int
+    ) -> Optional[ApiError]:
+        """Read-only version of the reservation gate used for explanations."""
+
+        group_name = batch["oncall_group"]
+        if not group_name:
+            return None
+        self._expire_reservations(conn, now_min, self._now_iso())
+        reservation = self._latest_reservation_row(conn, batch["id"])
+        if reservation is None or reservation["status"] in {
+            RES_CANCELLED,
+            RES_SUPERSEDED,
+            RES_ENDED,
+        }:
+            return self._reservation_required_error(
+                "RESERVATION_REQUIRED",
+                "This batch requires a valid reservation before its operations can be claimed.",
+                batch,
+                reservation,
+                now_min,
+            )
+        if reservation["status"] == RES_EXPIRED:
+            return self._reservation_required_error(
+                "RESERVATION_EXPIRED",
+                "The booked window passed without a successful claim; rebook before claiming.",
+                batch,
+                reservation,
+                now_min,
+            )
+        if now_min < reservation["start_at"]:
+            return self._reservation_required_error(
+                "RESERVATION_NOT_STARTED",
+                "The reserved maintenance window has not started yet.",
+                batch,
+                reservation,
+                now_min,
+            )
+        if now_min >= reservation["end_at"]:
+            return self._reservation_required_error(
+                "RESERVATION_WINDOW_ENDED",
+                "The reservation window has ended; no new forward claim is allowed.",
+                batch,
+                reservation,
+                now_min,
+            )
+        group = self._group_row(conn, group_name)
+        running = conn.execute(
+            "SELECT COUNT(*) AS n FROM run_slots "
+            "WHERE oncall_group = ? AND released_at IS NULL",
+            (group_name,),
+        ).fetchone()["n"]
+        if self._run_slot(conn, batch["id"]) is None and running >= group[
+            "max_concurrent_runs"
+        ]:
+            return ApiError(
+                409,
+                "GROUP_RUN_LIMIT_REACHED",
+                "The on-call group already uses all of its concurrent run slots.",
+                {
+                    "oncall_group": group_name,
+                    "max_concurrent_runs": group["max_concurrent_runs"],
+                    "running_batches": running,
+                    "reservation_id": reservation["id"],
+                },
+            )
+        return None
+
+    def forward_claim_blocker(
+        self, batch_ref: str, op_ref: str
+    ) -> Optional[dict[str, Any]]:
+        """Explain why a DAG-ready operation currently cannot be claimed."""
+
+        with self.transaction() as conn:
+            batch = self._get_batch_row(conn, batch_ref)
+            error = self._reservation_claim_blocker(
+                conn, batch, self._now_minute()
+            )
+            if error is None:
+                return None
+            return {
+                "code": error.code,
+                "message": error.message,
+                "details": error.details,
+            }
+
+    # ------------------------------------------------------------------
     # Forward execution claims and reports
     # ------------------------------------------------------------------
 
@@ -453,6 +1943,8 @@ class ReleaseService:
     ) -> dict[str, Any]:
         req = req or ClaimRequest()
         with self.transaction() as conn:
+            now_min = self._now_minute()
+            ts = self._now_iso()
             batch = self._get_batch_row(conn, batch_ref)
             op = self._get_operation_row(conn, batch["id"], op_ref)
 
@@ -500,6 +1992,16 @@ class ReleaseService:
                     {"prerequisites": blockers},
                 )
 
+            ts = self._now_iso()
+            reservation_snapshot: Optional[dict[str, Any]] = None
+            if batch["oncall_group"]:
+                # A reservation-bound batch may take new positive claims only
+                # inside its own booked window; the first such claim consumes
+                # one actual run slot of the on-call group.
+                reservation_snapshot = self._reservation_gate(
+                    conn, batch, op, ts, now_min=now_min
+                )
+
             lock = conn.execute(
                 "SELECT * FROM resource_locks WHERE resource_name = ? AND released_at IS NULL",
                 (op["resource_name"],),
@@ -527,7 +2029,6 @@ class ReleaseService:
             ).fetchone():
                 raise ApiError(409, "ATTEMPT_ID_IN_USE", "Attempt id already exists.")
 
-            ts = now_iso()
             try:
                 conn.execute(
                     """
@@ -575,6 +2076,7 @@ class ReleaseService:
     def report_forward(self, attempt_id: str, req: ReportRequest) -> dict[str, Any]:
         outcome = parse_forward_outcome(req)
         with self.transaction() as conn:
+            self._expire_reservations(conn, self._now_minute(), self._now_iso())
             attempt = conn.execute(
                 "SELECT * FROM operation_attempts WHERE id = ?", (attempt_id,)
             ).fetchone()
@@ -602,7 +2104,7 @@ class ReleaseService:
                     "An unknown result can only be clarified as succeeded or explicitly not executed; do not retry automatically.",
                 )
 
-            ts = now_iso()
+            ts = self._now_iso()
             conn.execute(
                 """
                 UPDATE operation_attempts
@@ -703,7 +2205,7 @@ class ReleaseService:
                     "Finished batch cannot be terminated; its resources are already released.",
                     {"batch_status": batch["status"]},
                 )
-            ts = now_iso()
+            ts = self._now_iso()
             self._begin_rollback(
                 conn,
                 batch["id"],
@@ -743,7 +2245,7 @@ class ReleaseService:
                     "Batch can complete only after every operation is confirmed successful.",
                     {"operations": [_row_to_dict(r) for r in not_success]},
                 )
-            ts = now_iso()
+            ts = self._now_iso()
             self._complete_batch(conn, batch["id"], ts)
             self._event(conn, batch["id"], None, "batch_completed", {"by": requested_by})
             return self._batch_detail(conn, batch["id"])
@@ -780,6 +2282,8 @@ class ReleaseService:
             (COMPLETED, ts, ts, ts, batch_id),
         )
         self._release_locks(conn, batch_id, ts)
+        self._release_run_slot(conn, batch_id, ts, "batch_completed")
+        self._close_active_reservation(conn, batch_id, ts, "batch_completed")
 
     def _close_rollback(
         self, conn: sqlite3.Connection, batch_id: str, has_residual: bool, ts: str
@@ -791,6 +2295,8 @@ class ReleaseService:
             (status, kind, ts, ts, batch_id),
         )
         self._release_locks(conn, batch_id, ts)
+        self._release_run_slot(conn, batch_id, ts, "batch_closed")
+        self._close_active_reservation(conn, batch_id, ts, "batch_closed")
         self._event(
             conn,
             batch_id,
@@ -798,6 +2304,59 @@ class ReleaseService:
             "batch_closed",
             {"closure_kind": kind, "status": status},
         )
+
+    def _release_run_slot(
+        self, conn: sqlite3.Connection, batch_id: str, ts: str, reason: str
+    ) -> None:
+        """The actual run slot is freed only when the batch itself ends."""
+
+        rows = conn.execute(
+            "SELECT id FROM run_slots WHERE batch_id = ? AND released_at IS NULL",
+            (batch_id,),
+        ).fetchall()
+        for row in rows:
+            conn.execute(
+                "UPDATE run_slots SET released_at = ?, release_reason = ? WHERE id = ?",
+                (ts, reason, row["id"]),
+            )
+            self._event(
+                conn,
+                batch_id,
+                None,
+                "run_slot_released",
+                {"run_slot_id": row["id"], "reason": reason},
+            )
+
+    def _close_active_reservation(
+        self, conn: sqlite3.Connection, batch_id: str, ts: str, reason: str
+    ) -> None:
+        """End any still-valid booking now that the batch itself has ended.
+
+        Both an unused ACTIVE booking and a CONSUMED one (already claimed) stop
+        occupying the calendar at that point; the row stays as history.
+        """
+
+        rows = conn.execute(
+            "SELECT * FROM batch_reservations "
+            "WHERE batch_id = ? AND status IN ('ACTIVE', 'CONSUMED')",
+            (batch_id,),
+        ).fetchall()
+        for row in rows:
+            conn.execute(
+                """
+                UPDATE batch_reservations
+                   SET status = ?, ended_at = ?, ended_reason = ?, updated_at = ?
+                 WHERE id = ? AND status IN ('ACTIVE', 'CONSUMED')
+                """,
+                (RES_ENDED, ts, reason, ts, row["id"]),
+            )
+            self._event(
+                conn,
+                batch_id,
+                None,
+                "reservation_ended",
+                {"reservation_id": row["id"], "reason": reason},
+            )
 
     def _release_locks(self, conn: sqlite3.Connection, batch_id: str, ts: str) -> None:
         conn.execute(
@@ -882,7 +2441,7 @@ class ReleaseService:
                 (op["id"],),
             ).fetchone()["n"]
             attempt_id = req.attempt_id or new_id("catt")
-            ts = now_iso()
+            ts = self._now_iso()
             conn.execute(
                 """
                 INSERT INTO compensation_attempts
@@ -923,7 +2482,7 @@ class ReleaseService:
             if current == COMP_UNKNOWN and outcome not in {COMP_SUCCEEDED, COMP_FAILED}:
                 raise ApiError(409, "UNKNOWN_AWAITS_EXPLICIT_REPORT", "Unknown compensation must be clarified explicitly.")
 
-            ts = now_iso()
+            ts = self._now_iso()
             conn.execute(
                 """
                 UPDATE compensation_attempts
@@ -983,7 +2542,7 @@ class ReleaseService:
                     (op["id"], COMP_UNKNOWN),
                 ).fetchone()
 
-            ts = now_iso()
+            ts = self._now_iso()
             if attempt is not None:
                 self._apply_compensation_report(conn, attempt, outcome, req, ts)
                 resolved_attempt_id = attempt["id"]
@@ -1132,7 +2691,7 @@ class ReleaseService:
                     "Residual was accepted; retain that decision or create a new audited remediation batch.",
                 )
             self._manual_gate(conn, op)
-            ts = now_iso()
+            ts = self._now_iso()
             conn.execute(
                 """
                 UPDATE operations
@@ -1188,7 +2747,7 @@ class ReleaseService:
                         )
                     included.append(anc["id"])
 
-            ts = now_iso()
+            ts = self._now_iso()
             acceptance_id = new_id("res")
             operation_ids = [root["id"], *included]
             conn.execute(
@@ -1472,6 +3031,17 @@ class ReleaseService:
                     for p in graph["deps"][op_id]
                 )
             )
+            # For a reservation-bound batch, expose whether the booking itself
+            # currently permits a new positive claim (now inside its window).
+            reservation_open = True
+            if batch["oncall_group"]:
+                reservation = self._latest_reservation_row(conn, batch["id"])
+                reservation_open = bool(
+                    reservation
+                    and reservation["status"] in RESERVATION_BLOCKING_STATES
+                    and reservation["start_at"] <= self._now_minute() < reservation["end_at"]
+                )
+                can_claim = can_claim and reservation_open
             comp_blockers = self._compensation_claim_blockers(conn, op)
             # Some blockers describe current state rather than DAG; expose both.
             comp_eligible = not comp_blockers and batch["status"] == ROLLING_BACK
@@ -1517,6 +3087,7 @@ class ReleaseService:
                     "settled": self._operation_settled(op),
                     "can_claim_forward": can_claim,
                     "claimable": can_claim,
+                    "reservation_open": reservation_open,
                     "compensation_eligible": comp_eligible,
                     "compensation_blockers": comp_blockers,
                     "residual_accepted": op["compensation_status"] == COMP_RESIDUAL_ACCEPTED,
@@ -1558,6 +3129,10 @@ class ReleaseService:
             "has_accepted_residual": any_residual,
             "has_residual": any_residual,
             "all_operations_settled": all_settled,
+            "oncall_group": batch["oncall_group"],
+            "reservation_required": bool(batch["oncall_group"]),
+            "reservation": self._batch_reservation_summary(conn, batch["id"]),
+            "run_slot": self._run_slot(conn, batch["id"]),
             "terminate_reason": batch["terminate_reason"],
             "requested_by": batch["requested_by"],
             "created_at": batch["created_at"],
@@ -1577,6 +3152,25 @@ class ReleaseService:
                 "manually_restored": sum(o["manual_restored"] for o in ops),
                 "residual_accepted": sum(o["residual_accepted"] for o in ops),
             },
+        }
+
+    def _batch_reservation_summary(
+        self, conn: sqlite3.Connection, batch_id: str
+    ) -> Optional[dict[str, Any]]:
+        row = self._latest_reservation_row(conn, batch_id)
+        if row is None:
+            return None
+        detail = self._reservation_detail(conn, row)
+        return {
+            "id": detail["id"],
+            "status": detail["status"],
+            "state": detail["state"],
+            "version": detail["version"],
+            "booked_start": detail["booked_start"],
+            "booked_end": detail["booked_end"],
+            "duration_minutes": detail["duration_minutes"],
+            "resources": detail["resources"],
+            "run_slot": detail["run_slot"],
         }
 
     def list_resources_for_batch(
@@ -1614,7 +3208,7 @@ class ReleaseService:
     ) -> None:
         conn.execute(
             "INSERT INTO events (batch_id, operation_id, event_type, payload, created_at) VALUES (?, ?, ?, ?, ?)",
-            (batch_id, operation_id, event_type, json.dumps(payload, ensure_ascii=False), now_iso()),
+            (batch_id, operation_id, event_type, json.dumps(payload, ensure_ascii=False), self._now_iso()),
         )
 
     def _claim_response(

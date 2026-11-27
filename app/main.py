@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from datetime import datetime
+from typing import Any, Callable, Optional
 
 from fastapi import APIRouter, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
@@ -12,7 +13,10 @@ from .models import (
     BatchCreate,
     ClaimRequest,
     ManualActionRequest,
+    OncallGroupConfig,
     ReportRequest,
+    ReservationCreate,
+    ReservationUpdate,
     SimulatorRunRequest,
     TerminateRequest,
 )
@@ -20,8 +24,12 @@ from .service import ApiError, ReleaseService
 from .simulator import run_all, run_compensation, run_forward
 
 
-def create_app(db_path: Optional[str] = None) -> FastAPI:
-    service = ReleaseService(db_path)
+def create_app(
+    db_path: Optional[str] = None,
+    clock: Optional[Callable[[], datetime]] = None,
+    timezone_name: str = "UTC",
+) -> FastAPI:
+    service = ReleaseService(db_path, clock=clock, timezone_name=timezone_name)
     database_path = service.db_path
 
     app = FastAPI(
@@ -287,6 +295,80 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
         return service.list_events(batch_ref, limit=limit)
 
     # ------------------------------------------------------------------
+    # On-call groups, duty windows and release reservations
+    # ------------------------------------------------------------------
+
+    @app.get("/time")
+    def service_time() -> dict[str, Any]:
+        return service.current_time()
+
+    @app.put("/oncall-groups/{group_name}", status_code=200)
+    def configure_group(group_name: str, payload: OncallGroupConfig) -> dict[str, Any]:
+        return service.configure_oncall_group(group_name, payload)
+
+    @app.post("/oncall-groups", status_code=201)
+    def create_group(payload: OncallGroupConfig) -> dict[str, Any]:
+        if not payload.name:
+            raise ApiError(422, "INVALID_ONCALL_GROUP", "oncall group name is required.")
+        return service.configure_oncall_group(payload.name, payload)
+
+    @app.get("/oncall-groups")
+    def list_groups() -> list[dict[str, Any]]:
+        return service.list_oncall_groups()
+
+    @app.get("/oncall-groups/{group_name}")
+    def get_group(group_name: str) -> dict[str, Any]:
+        return service.get_oncall_group(group_name)
+
+    @app.get("/oncall-groups/{group_name}/availability")
+    def group_availability(group_name: str, days: int = 7) -> dict[str, Any]:
+        return service.group_availability(group_name, days=days)
+
+    @app.delete("/oncall-groups/{group_name}")
+    def delete_group(group_name: str) -> dict[str, Any]:
+        return service.delete_oncall_group(group_name)
+
+    @app.post("/batches/{batch_ref}/reservation", status_code=201)
+    def create_reservation(
+        batch_ref: str, payload: Optional[ReservationCreate] = None
+    ) -> dict[str, Any]:
+        return service.create_reservation(batch_ref, payload)
+
+    @app.get("/batches/{batch_ref}/reservation")
+    def get_reservation(batch_ref: str) -> dict[str, Any]:
+        return service.get_reservation(batch_ref)
+
+    @app.put("/batches/{batch_ref}/reservation")
+    @app.patch("/batches/{batch_ref}/reservation")
+    def update_reservation(
+        batch_ref: str, payload: Optional[ReservationUpdate] = None
+    ) -> dict[str, Any]:
+        return service.update_reservation(batch_ref, payload)
+
+    @app.delete("/batches/{batch_ref}/reservation")
+    def cancel_reservation(batch_ref: str) -> dict[str, Any]:
+        return service.cancel_reservation(batch_ref)
+
+    # Friendly aliases used by different teams.
+    @app.post("/release-batches/{batch_ref}/reservations", status_code=201)
+    def create_reservation_alias(
+        batch_ref: str, payload: Optional[ReservationCreate] = None
+    ) -> dict[str, Any]:
+        return service.create_reservation(batch_ref, payload)
+
+    @app.get("/release-batches/{batch_ref}/reservations")
+    def get_reservation_alias(batch_ref: str) -> dict[str, Any]:
+        return service.get_reservation(batch_ref)
+
+    @app.get("/reservations")
+    def list_reservations(
+        group: Optional[str] = None, all: bool = True, limit: int = 200  # noqa: A002
+    ) -> list[dict[str, Any]]:
+        return service.list_reservations(
+            group=group, include_ended=all, limit=limit
+        )
+
+    # ------------------------------------------------------------------
     # Local deterministic simulator endpoints (no real deployment/commands)
     # ------------------------------------------------------------------
 
@@ -374,6 +456,56 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
     @v1.get("/resources")
     def v1_resources(all: bool = False) -> list[dict[str, Any]]:  # noqa: A002
         return service.list_resources(all)
+
+    @v1.get("/time")
+    def v1_time() -> dict[str, Any]:
+        return service.current_time()
+
+    @v1.put("/oncall-groups/{group_name}")
+    def v1_configure_group(
+        group_name: str, payload: OncallGroupConfig
+    ) -> dict[str, Any]:
+        return service.configure_oncall_group(group_name, payload)
+
+    @v1.get("/oncall-groups")
+    def v1_list_groups() -> list[dict[str, Any]]:
+        return service.list_oncall_groups()
+
+    @v1.get("/oncall-groups/{group_name}")
+    def v1_get_group(group_name: str) -> dict[str, Any]:
+        return service.get_oncall_group(group_name)
+
+    @v1.get("/oncall-groups/{group_name}/availability")
+    def v1_group_availability(group_name: str, days: int = 7) -> dict[str, Any]:
+        return service.group_availability(group_name, days=days)
+
+    @v1.post("/batches/{batch_ref}/reservation", status_code=201)
+    def v1_create_reservation(
+        batch_ref: str, payload: Optional[ReservationCreate] = None
+    ) -> dict[str, Any]:
+        return service.create_reservation(batch_ref, payload)
+
+    @v1.get("/batches/{batch_ref}/reservation")
+    def v1_get_reservation(batch_ref: str) -> dict[str, Any]:
+        return service.get_reservation(batch_ref)
+
+    @v1.put("/batches/{batch_ref}/reservation")
+    def v1_update_reservation(
+        batch_ref: str, payload: Optional[ReservationUpdate] = None
+    ) -> dict[str, Any]:
+        return service.update_reservation(batch_ref, payload)
+
+    @v1.delete("/batches/{batch_ref}/reservation")
+    def v1_cancel_reservation(batch_ref: str) -> dict[str, Any]:
+        return service.cancel_reservation(batch_ref)
+
+    @v1.get("/reservations")
+    def v1_list_reservations(
+        group: Optional[str] = None, all: bool = True, limit: int = 200  # noqa: A002
+    ) -> list[dict[str, Any]]:
+        return service.list_reservations(
+            group=group, include_ended=all, limit=limit
+        )
 
     app.include_router(v1)
 

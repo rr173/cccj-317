@@ -40,7 +40,8 @@ CREATE TABLE IF NOT EXISTS batches (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     completed_at TEXT,
-    released_at TEXT
+    released_at TEXT,
+    oncall_group TEXT
 );
 
 CREATE TABLE IF NOT EXISTS operations (
@@ -132,6 +133,93 @@ CREATE TABLE IF NOT EXISTS residual_acceptances (
     created_at TEXT NOT NULL
 );
 
+-- ---------------------------------------------------------------------
+-- Release reservations (maintenance windows)
+-- ---------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS oncall_groups (
+    name TEXT PRIMARY KEY,
+    max_concurrent_reservations INTEGER NOT NULL,
+    max_concurrent_runs INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- ``start_at``/``end_at`` are inclusive start / exclusive end as Unix minutes.
+CREATE TABLE IF NOT EXISTS duty_windows (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_name TEXT NOT NULL REFERENCES oncall_groups(name) ON DELETE CASCADE,
+    kind TEXT NOT NULL,             -- ONCE | WEEKLY
+    start_at INTEGER,               -- ONCE only
+    end_at INTEGER,                 -- ONCE only
+    weekdays TEXT,                  -- WEEKLY: JSON list, Monday=0
+    start_clock INTEGER,            -- WEEKLY: minutes after 00:00 UTC
+    end_clock INTEGER,              -- WEEKLY: may be <= start_clock (overnight)
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_duty_windows_group ON duty_windows(group_name);
+
+-- Every row is an immutable calendar entry.  A reservation holds at most one
+-- ACTIVE row; supersede/cancel/expiry/consume flip the old row's state and a
+-- later row carries the new ``version``.  Historic windows therefore remain
+-- auditable without a mutable "current" pointer.
+CREATE TABLE IF NOT EXISTS batch_reservations (
+    id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
+    oncall_group TEXT NOT NULL REFERENCES oncall_groups(name),
+    status TEXT NOT NULL,           -- ACTIVE | SUPERSEDED | CANCELLED | EXPIRED | CONSUMED
+    version INTEGER NOT NULL,
+    requested_start INTEGER NOT NULL,
+    requested_end INTEGER NOT NULL,
+    duration_minutes INTEGER NOT NULL,
+    start_at INTEGER NOT NULL,
+    end_at INTEGER NOT NULL,
+    start_iso TEXT NOT NULL,
+    end_iso TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    ended_at TEXT,
+    ended_reason TEXT,
+    UNIQUE(batch_id, version)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_reservation
+    ON batch_reservations(batch_id)
+    WHERE status = 'ACTIVE';
+
+CREATE INDEX IF NOT EXISTS idx_reservations_window
+    ON batch_reservations(oncall_group, start_at, end_at);
+
+-- The reservation calendar covers every resource in the batch.
+CREATE TABLE IF NOT EXISTS reservation_resources (
+    reservation_id TEXT NOT NULL REFERENCES batch_reservations(id) ON DELETE CASCADE,
+    resource_name TEXT NOT NULL,
+    PRIMARY KEY (reservation_id, resource_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_reservation_resources_name
+    ON reservation_resources(resource_name);
+
+-- A batch gets its actual runtime slot once, at its first successful forward
+-- claim inside the reserved window.
+CREATE TABLE IF NOT EXISTS run_slots (
+    id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
+    oncall_group TEXT NOT NULL REFERENCES oncall_groups(name),
+    reservation_id TEXT NOT NULL REFERENCES batch_reservations(id),
+    acquired_at TEXT NOT NULL,
+    released_at TEXT,
+    release_reason TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_one_run_slot
+    ON run_slots(batch_id)
+    WHERE released_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_run_slots_group
+    ON run_slots(oncall_group, released_at);
+
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     batch_id TEXT,
@@ -161,4 +249,28 @@ def connect(db_path: Optional[str | Path] = None) -> sqlite3.Connection:
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    _migrate(conn)
     conn.commit()
+
+
+# Columns added after the first release.  CREATE TABLE IF NOT EXISTS does not
+# alter an existing table, so an older database file needs these migrations.
+_ADDED_COLUMNS = {
+    "batches": {
+        "oncall_group": "TEXT",
+    },
+}
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    for table, columns in _ADDED_COLUMNS.items():
+        existing = {
+            row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        for column, decl in columns.items():
+            if column not in existing:
+                try:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+                except sqlite3.OperationalError:
+                    # Another process may have migrated concurrently.
+                    pass
