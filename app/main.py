@@ -19,11 +19,14 @@ from .models import (
     ReportRequest,
     ReservationCreate,
     ReservationUpdate,
+    RolloutHealthRequest,
+    RolloutPlanCreate,
+    RolloutTerminateRequest,
     SimulatorRunRequest,
     TerminateRequest,
 )
 from .service import ApiError, ReleaseService
-from .simulator import run_all, run_compensation, run_forward
+from .simulator import run_all, run_compensation, run_forward, run_rollout_plan
 
 
 def create_app(
@@ -409,6 +412,36 @@ def create_app(
         )
 
     # ------------------------------------------------------------------
+    # Staged rollout plans
+    # ------------------------------------------------------------------
+
+    @app.post("/rollout-plans", status_code=201)
+    def create_rollout_plan(payload: RolloutPlanCreate) -> dict[str, Any]:
+        return service.create_rollout_plan(payload)
+
+    @app.get("/rollout-plans")
+    def list_rollout_plans(limit: int = 100) -> list[dict[str, Any]]:
+        return service.list_rollout_plans(limit=limit)
+
+    @app.get("/rollout-plans/{plan_ref}")
+    def get_rollout_plan(plan_ref: str) -> dict[str, Any]:
+        return service.get_rollout_plan(plan_ref)
+
+    @app.post("/rollout-plans/{plan_ref}/health")
+    def record_stage_health(plan_ref: str, payload: RolloutHealthRequest) -> dict[str, Any]:
+        return service.record_stage_health(plan_ref, payload)
+
+    @app.post("/rollout-plans/{plan_ref}/terminate")
+    def terminate_rollout_plan(
+        plan_ref: str, payload: Optional[RolloutTerminateRequest] = None
+    ) -> dict[str, Any]:
+        return service.terminate_rollout_plan(plan_ref, payload)
+
+    @app.get("/rollout-plans/{plan_ref}/events")
+    def rollout_plan_events(plan_ref: str, limit: int = 500) -> list[dict[str, Any]]:
+        return service.list_rollout_plan_events(plan_ref, limit=limit)
+
+    # ------------------------------------------------------------------
     # Local deterministic simulator endpoints (no real deployment/commands)
     # ------------------------------------------------------------------
 
@@ -429,6 +462,12 @@ def create_app(
         batch_ref: str, payload: Optional[SimulatorRunRequest] = None
     ) -> dict[str, Any]:
         return run_all(service, batch_ref, payload)
+
+    @app.post("/simulator/rollout-plans/{plan_ref}/run")
+    def sim_rollout_plan(
+        plan_ref: str, payload: Optional[SimulatorRunRequest] = None
+    ) -> dict[str, Any]:
+        return run_rollout_plan(service, plan_ref, payload)
 
     # A versioned mirror of the stable API.
     v1 = APIRouter(prefix="/api/v1")
@@ -580,6 +619,32 @@ def create_app(
         return service.list_reservations(
             group=group, include_ended=all, limit=limit
         )
+
+    @v1.post("/rollout-plans", status_code=201)
+    def v1_create_rollout_plan(payload: RolloutPlanCreate) -> dict[str, Any]:
+        return service.create_rollout_plan(payload)
+
+    @v1.get("/rollout-plans")
+    def v1_list_rollout_plans(limit: int = 100) -> list[dict[str, Any]]:
+        return service.list_rollout_plans(limit=limit)
+
+    @v1.get("/rollout-plans/{plan_ref}")
+    def v1_get_rollout_plan(plan_ref: str) -> dict[str, Any]:
+        return service.get_rollout_plan(plan_ref)
+
+    @v1.post("/rollout-plans/{plan_ref}/health")
+    def v1_record_stage_health(plan_ref: str, payload: RolloutHealthRequest) -> dict[str, Any]:
+        return service.record_stage_health(plan_ref, payload)
+
+    @v1.post("/rollout-plans/{plan_ref}/terminate")
+    def v1_terminate_rollout_plan(
+        plan_ref: str, payload: Optional[RolloutTerminateRequest] = None
+    ) -> dict[str, Any]:
+        return service.terminate_rollout_plan(plan_ref, payload)
+
+    @v1.get("/rollout-plans/{plan_ref}/events")
+    def v1_rollout_plan_events(plan_ref: str, limit: int = 500) -> list[dict[str, Any]]:
+        return service.list_rollout_plan_events(plan_ref, limit=limit)
 
     app.include_router(v1)
 

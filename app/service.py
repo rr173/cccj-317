@@ -103,6 +103,33 @@ RS_SUPERSEDED = "SUPERSEDED"
 
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]+\Z")
 
+# Staged rollout plan states.
+PLAN_ACTIVE = "ACTIVE"                    # at least one stage still runs/waits
+PLAN_ROLLING_BACK = "ROLLING_BACK"        # whole-plan rollback in progress
+PLAN_SUCCEEDED = "SUCCEEDED"              # last stage passed its health check
+PLAN_CLOSED_CLEAN = "CLOSED_CLEAN"        # rollback finished without residual
+PLAN_CLOSED_RESIDUAL = "CLOSED_RESIDUAL"  # rollback finished with accepted residual
+PLAN_TERMINAL_STATUSES = {
+    PLAN_SUCCEEDED,
+    PLAN_CLOSED_CLEAN,
+    PLAN_CLOSED_RESIDUAL,
+}
+
+# Rollout stage states.
+STAGE_PENDING = "PENDING"                  # not reached yet
+STAGE_ACTIVE = "ACTIVE"                    # its batch may take new forward claims
+STAGE_AWAITING_HEALTH = "AWAITING_HEALTH"  # all ops succeeded, waiting for verdict
+STAGE_PASSED = "PASSED"                    # health PASS recorded
+STAGE_FAILED = "FAILED"                    # health FAIL recorded; triggers rollback
+STAGE_ROLLING_BACK = "ROLLING_BACK"        # being disposed during plan rollback
+STAGE_SKIPPED = "SKIPPED"                  # never started, rolled back without action
+STAGE_DISPOSED_CLEAN = "DISPOSED_CLEAN"    # member batch closed clean
+STAGE_DISPOSED_RESIDUAL = "DISPOSED_RESIDUAL"
+
+# The resource_locks.status value used while a plan reserves a resource before
+# its member batch has claimed the operation.
+LOCK_PLAN_RESERVED = "PLAN_RESERVED"
+
 WEEKDAY_NAMES = {
     "monday": 0,
     "mon": 0,
@@ -1965,6 +1992,30 @@ class ReleaseService:
 
         with self.transaction() as conn:
             batch = self._get_batch_row(conn, batch_ref)
+            # Surface staged-rollout gating before reservation explanations.
+            stage = self._stage_for_batch(conn, batch["id"])
+            if stage is not None:
+                plan = self._get_plan_row(conn, stage["plan_id"])
+                if plan["status"] != PLAN_ACTIVE or stage["status"] != STAGE_ACTIVE:
+                    code = (
+                        "ROLLOUT_PLAN_FORWARD_CLOSED"
+                        if plan["status"] != PLAN_ACTIVE
+                        else "STAGE_NOT_ACTIVE"
+                    )
+                    return {
+                        "code": code,
+                        "message": (
+                            "The rollout plan is rolling back or closed."
+                            if plan["status"] != PLAN_ACTIVE
+                            else "Only the current active stage may take new forward claims."
+                        ),
+                        "details": {
+                            "rollout_plan_id": plan["id"],
+                            "plan_status": plan["status"],
+                            "stage_no": stage["stage_no"],
+                            "stage_status": stage["status"],
+                        },
+                    }
             error = self._reservation_claim_blocker(
                 conn, batch, self._now_minute()
             )
@@ -2051,6 +2102,12 @@ class ReleaseService:
                     # A replayed claim must never re-acquire a usage right.
                     return self._claim_response(conn, batch["id"], existing["id"], idempotent=True)
 
+            # A batch governed by a staged rollout plan may only take new
+            # forward claims while it is the plan's current active stage.  Run
+            # this before the generic batch-status check so callers get the
+            # plan-specific reason while the plan is rolling back.
+            self._plan_forward_claim_gate(conn, batch)
+
             if batch["status"] != ACTIVE:
                 raise ApiError(
                     409,
@@ -2116,6 +2173,10 @@ class ReleaseService:
                 "SELECT * FROM resource_locks WHERE resource_name = ? AND released_at IS NULL",
                 (op["resource_name"],),
             ).fetchone()
+            # A plan member batch already holds a PLAN_RESERVED row for each of
+            # its resources; the first real claim converts that reservation
+            # into a normal HELD lock instead of inserting a second row.
+            plan_reservation_held = False
             if lock is not None and lock["batch_id"] != batch["id"]:
                 other = self._get_batch_row(conn, lock["batch_id"])
                 raise ApiError(
@@ -2128,6 +2189,8 @@ class ReleaseService:
                         "locked_operation_id": lock["operation_id"],
                     },
                 )
+            if lock is not None and lock["operation_id"] == op["id"] and lock["status"] == LOCK_PLAN_RESERVED:
+                plan_reservation_held = True
 
             attempt_no = conn.execute(
                 "SELECT COALESCE(MAX(attempt_no), 0) + 1 AS n FROM operation_attempts WHERE operation_id = ?",
@@ -2157,11 +2220,18 @@ class ReleaseService:
                         ts,
                     ),
                 )
-                conn.execute(
-                    "INSERT INTO resource_locks (resource_name, batch_id, operation_id, status, acquired_at) "
-                    "VALUES (?, ?, ?, 'HELD', ?)",
-                    (op["resource_name"], batch["id"], op["id"], ts),
-                )
+                if plan_reservation_held:
+                    conn.execute(
+                        "UPDATE resource_locks SET status = 'HELD' "
+                        "WHERE resource_name = ? AND operation_id = ? AND released_at IS NULL",
+                        (op["resource_name"], op["id"]),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO resource_locks (resource_name, batch_id, operation_id, status, acquired_at) "
+                        "VALUES (?, ?, ?, 'HELD', ?)",
+                        (op["resource_name"], batch["id"], op["id"], ts),
+                    )
             except sqlite3.IntegrityError as exc:
                 raise ApiError(
                     409,
@@ -2252,13 +2322,25 @@ class ReleaseService:
                     """,
                     (NOT_EXECUTED, COMP_NOT_REQUIRED, "executor_reported_not_executed", ts, op["id"]),
                 )
-                self._begin_rollback(
-                    conn,
-                    attempt["batch_id"],
-                    reason="operation_reported_not_executed",
-                    requested_by=None,
-                    ts=ts,
-                )
+                plan_stage = self._stage_for_batch(conn, attempt["batch_id"])
+                if plan_stage is not None:
+                    # An explicit not-executed inside a plan starts the
+                    # whole-plan rollback, not a single-batch one.
+                    self._begin_plan_rollback(
+                        conn,
+                        plan_stage["plan_id"],
+                        reason="operation_reported_not_executed",
+                        requested_by=None,
+                        ts=ts,
+                    )
+                else:
+                    self._begin_rollback(
+                        conn,
+                        attempt["batch_id"],
+                        reason="operation_reported_not_executed",
+                        requested_by=None,
+                        ts=ts,
+                    )
             else:  # UNKNOWN: remains occupying and awaits clarification.
                 conn.execute(
                     "UPDATE operations SET forward_status = ?, updated_at = ? WHERE id = ?",
@@ -2317,6 +2399,8 @@ class ReleaseService:
         req = req or TerminateRequest()
         with self.transaction() as conn:
             batch = self._get_batch_row(conn, batch_ref)
+            # Member batches of a rollout plan cannot be terminated directly.
+            self._plan_guard_batch_action(conn, batch["id"], "terminate")
             if batch["status"] in TERMINAL_BATCH_STATUSES:
                 raise ApiError(
                     409,
@@ -2344,6 +2428,9 @@ class ReleaseService:
     def complete(self, batch_ref: str, requested_by: Optional[str] = None) -> dict[str, Any]:
         with self.transaction() as conn:
             batch = self._get_batch_row(conn, batch_ref)
+            # A plan member batch completes via the plan's health flow, never
+            # through the standalone batch completion endpoint.
+            self._plan_guard_batch_action(conn, batch["id"], "complete")
             if batch["status"] == COMPLETED:
                 return self._batch_detail(conn, batch["id"])
             if batch["status"] != ACTIVE:
@@ -2485,6 +2572,14 @@ class ReleaseService:
 
     def _reconcile(self, conn: sqlite3.Connection, batch_id: str, ts: str) -> None:
         batch = self._get_batch_row(conn, batch_id)
+        plan_stage = self._stage_for_batch(conn, batch_id)
+        if plan_stage is not None:
+            # Plan member batches are driven by the plan state machine: the
+            # standalone auto-complete and rollback closure must not fire, or
+            # resources would be released before the plan allows it.
+            self._reconcile_rollout_plan(conn, plan_stage["plan_id"], ts)
+            return
+
         ops = conn.execute(
             "SELECT * FROM operations WHERE batch_id = ? ORDER BY position", (batch_id,)
         ).fetchall()
@@ -2539,6 +2634,9 @@ class ReleaseService:
                     "Compensation claims are accepted only after rollback/termination starts.",
                     {"batch_status": batch["status"]},
                 )
+
+            # In a plan rollback, later stages must be disposed first.
+            self._plan_rollback_gate(conn, batch["id"])
 
             blockers = self._compensation_claim_blockers(conn, op)
             if blockers:
@@ -2666,6 +2764,9 @@ class ReleaseService:
                 self._apply_compensation_report(conn, attempt, outcome, req, ts)
                 resolved_attempt_id = attempt["id"]
             else:
+                # A brand-new direct record is itself a new disposal action and
+                # must respect the plan's back-to-front rollback order.
+                self._plan_rollback_gate(conn, batch["id"])
                 blockers = self._compensation_claim_blockers(conn, op)
                 if blockers:
                     code = "COMPENSATION_NOT_ELIGIBLE"
@@ -2801,6 +2902,8 @@ class ReleaseService:
             op = self._get_operation_row(conn, batch["id"], op_ref)
             if batch["status"] != ROLLING_BACK:
                 raise ApiError(409, "ROLLBACK_NOT_OPEN", "Manual restoration is recorded during rollback.")
+            # Plan rollback disposes stages back-to-front.
+            self._plan_rollback_gate(conn, batch["id"])
             if op["compensation_status"] == COMP_MANUAL_RESTORED:
                 return self._batch_detail(conn, batch["id"])
             if op["compensation_status"] == COMP_RESIDUAL_ACCEPTED:
@@ -2844,6 +2947,8 @@ class ReleaseService:
                 return self._batch_detail(conn, batch["id"])
             if not root_already_accepted and root["compensation_status"] in CLEAN_RESTORATION_STATES:
                 raise ApiError(409, "ALREADY_RESTORED", "Operation is already cleanly restored.")
+            # Plan rollback disposes stages back-to-front.
+            self._plan_rollback_gate(conn, batch["id"])
             # Further residual propagation may pass a descendant that was
             # already explicitly accepted as residual. A clean manual restore
             # uses the strict mode and still rejects that case.
@@ -3307,9 +3412,13 @@ class ReleaseService:
             """
         ).fetchall()
         for row in claim_rows:
-            if row["batch_status"] in TERMINAL_BATCH_STATUSES:
+            plan_row = self._plan_for_batch(conn, row["batch_id"])
+            plan_open = plan_row is not None and plan_row["status"] not in PLAN_TERMINAL_STATUSES
+            if row["batch_status"] in TERMINAL_BATCH_STATUSES and not plan_open:
                 # Terminal batches only contribute through the effective-version
                 # rule above, so a replaced target stops being protected.
+                # A batch whose rollout plan is still open keeps its rollback
+                # protection below, even if the member batch itself completed.
                 continue
             context = {
                 "operation_name": row["operation_name"],
@@ -3357,9 +3466,11 @@ class ReleaseService:
                     # Acceptance confirms the target is still effective; the
                     # effective-version rule already keeps it protected.
                     continue
-                elif row["batch_status"] in TERMINAL_BATCH_STATUSES:
+                elif row["batch_status"] in TERMINAL_BATCH_STATUSES and not plan_open:
                     # The batch ended successfully: a rollback is no longer
                     # possible, so only the now-effective target is protected.
+                    # A passed stage whose plan is still open (later stages
+                    # running, or a verdict pending) keeps rollback protection.
                     continue
                 else:
                     add(
@@ -3805,6 +3916,17 @@ class ReleaseService:
         batch = self._get_batch_row(conn, batch_id)
         graph = self._graph(conn, batch_id)
         ops: list[dict[str, Any]] = []
+        plan_stage = self._stage_for_batch(conn, batch_id)
+        plan_info: Optional[dict[str, Any]] = None
+        if plan_stage is not None:
+            plan_row = self._get_plan_row(conn, plan_stage["plan_id"])
+            plan_info = {
+                "rollout_plan_id": plan_row["id"],
+                "plan_status": plan_row["status"],
+                "stage_no": plan_stage["stage_no"],
+                "stage_status": plan_stage["status"],
+                "stage_is_active": plan_stage["status"] == STAGE_ACTIVE,
+            }
 
         for op_id, op in graph["by_id"].items():
             attempt = conn.execute(
@@ -3847,6 +3969,9 @@ class ReleaseService:
                     for p in graph["deps"][op_id]
                 )
             )
+            # A plan member batch may claim only while it is the active stage.
+            if plan_stage is not None:
+                can_claim = can_claim and plan_stage["status"] == STAGE_ACTIVE
             # For a reservation-bound batch, expose whether the booking itself
             # currently permits a new positive claim (now inside its window).
             reservation_open = True
@@ -3954,8 +4079,8 @@ class ReleaseService:
             "status": batch["status"],
             "state": batch["status"],
             "phase": batch["status"],
-            "can_complete": batch["status"] == ACTIVE and all_forward_succeeded,
-            "completable": batch["status"] == ACTIVE and all_forward_succeeded,
+            "can_complete": batch["status"] == ACTIVE and all_forward_succeeded and plan_stage is None,
+            "completable": batch["status"] == ACTIVE and all_forward_succeeded and plan_stage is None,
             "closure_kind": batch["closure_kind"],
             "rollback_kind": batch["closure_kind"],
             "released": released,
@@ -3971,6 +4096,7 @@ class ReleaseService:
             "reservation_required": bool(batch["oncall_group"]),
             "reservation": self._batch_reservation_summary(conn, batch["id"]),
             "run_slot": self._run_slot(conn, batch["id"]),
+            "rollout_plan": plan_info,
             "terminate_reason": batch["terminate_reason"],
             "requested_by": batch["requested_by"],
             "created_at": batch["created_at"],
@@ -4040,14 +4166,23 @@ class ReleaseService:
     def _event(
         self,
         conn: sqlite3.Connection,
-        batch_id: str,
+        batch_id: Optional[str],
         operation_id: Optional[str],
         event_type: str,
         payload: dict[str, Any],
+        plan_id: Optional[str] = None,
     ) -> None:
         conn.execute(
-            "INSERT INTO events (batch_id, operation_id, event_type, payload, created_at) VALUES (?, ?, ?, ?, ?)",
-            (batch_id, operation_id, event_type, json.dumps(payload, ensure_ascii=False), self._now_iso()),
+            "INSERT INTO events (batch_id, operation_id, plan_id, event_type, payload, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                batch_id,
+                operation_id,
+                plan_id,
+                event_type,
+                json.dumps(payload, ensure_ascii=False),
+                self._now_iso(),
+            ),
         )
 
     def _claim_response(
@@ -4139,3 +4274,18 @@ class ReleaseService:
             "attempt": _row_to_dict(attempt),
             "batch": self._batch_detail(conn, batch_id),
         }
+
+
+
+
+# Staged rollout plans live in a dedicated module.  Importing it after the core
+# class is defined avoids a circular-import problem; the subclass below is the
+# concrete service used everywhere (including ``create_app``).
+from .rollout import RolloutPlanMixin  # noqa: E402
+
+
+class _ConcreteReleaseService(ReleaseService, RolloutPlanMixin):
+    pass
+
+
+ReleaseService = _ConcreteReleaseService  # type: ignore[assignment,misc]

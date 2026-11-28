@@ -479,6 +479,9 @@ class SimulatorRunRequest(BaseModel):
     unknown_compensation: List[str] = Field(default_factory=list)
     max_steps: int = 1000
     actor: str = "local-simulator"
+    # Used by the rollout-plan simulator: stage number (as a string) or batch id
+    # mapped to "PASS"/"FAIL".  Stages without an entry default to PASS.
+    plan_health: Dict[str, str] = Field(default_factory=dict)
 
 
 class DutyWindowSpec(BaseModel):
@@ -759,3 +762,168 @@ class ReservationCreate(ReservationTimingFields):
 
 class ReservationUpdate(ReservationTimingFields):
     pass
+
+
+class RolloutStageSpec(BaseModel):
+    """One stage of a staged rollout plan, bound to a single existing batch."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    batch_id: Annotated[
+        str,
+        Field(
+            min_length=1,
+            validation_alias=AliasChoices(
+                "batch_id", "batch", "id", "release_id", "member_batch_id"
+            ),
+        ),
+    ]
+
+    @field_validator("batch_id")
+    @classmethod
+    def strip_batch(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be empty")
+        return value
+
+
+class RolloutPlanCreate(BaseModel):
+    """Create and atomically start a staged rollout plan.
+
+    Stages are executed in the given order; each stage is one existing batch.
+    All stage batches must be unfinished, unclaimed by any plan, and use
+    pairwise disjoint resources.
+    """
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    id: Annotated[
+        Optional[str],
+        Field(
+            default=None,
+            validation_alias=AliasChoices("id", "plan_id", "key", "rollout_id"),
+        ),
+    ] = None
+    name: Annotated[
+        Optional[str],
+        Field(
+            default=None,
+            validation_alias=AliasChoices("name", "plan_name", "title", "label"),
+        ),
+    ] = None
+    stages: Annotated[
+        List[RolloutStageSpec],
+        Field(
+            min_length=1,
+            validation_alias=AliasChoices(
+                "stages",
+                "batches",
+                "rollout_stages",
+                "phases",
+                "steps",
+                "members",
+            ),
+        ),
+    ]
+    created_by: Annotated[
+        Optional[str],
+        Field(
+            default=None,
+            validation_alias=AliasChoices(
+                "created_by", "requested_by", "by", "operator", "actor"
+            ),
+        ),
+    ] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_bare_list(cls, data: Any) -> Any:
+        if isinstance(data, list):
+            return {"stages": data}
+        return data
+
+    @field_validator("id")
+    @classmethod
+    def strip_id(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        value = value.strip()
+        return value or None
+
+    @field_validator("stages", mode="before")
+    @classmethod
+    def _string_stage_to_object(cls, value: Any) -> Any:
+        if isinstance(value, (list, tuple)):
+            normalized = []
+            for item in value:
+                if isinstance(item, str):
+                    normalized.append({"batch_id": item})
+                else:
+                    normalized.append(item)
+            return normalized
+        return value
+
+
+class RolloutHealthRequest(BaseModel):
+    """Health verdict for the stage that is waiting for a health conclusion."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    verdict: Annotated[
+        str,
+        Field(
+            validation_alias=AliasChoices(
+                "verdict", "health", "outcome", "result", "conclusion", "decision"
+            )
+        ),
+    ]
+    reason: Annotated[
+        Optional[str],
+        Field(
+            default=None,
+            validation_alias=AliasChoices("reason", "note", "message", "comment"),
+        ),
+    ] = None
+    decided_by: Annotated[
+        Optional[str],
+        Field(
+            default=None,
+            validation_alias=AliasChoices(
+                "decided_by", "acted_by", "accepted_by", "by", "operator", "actor"
+            ),
+        ),
+    ] = None
+
+    @field_validator("verdict")
+    @classmethod
+    def normalize_verdict(cls, value: str) -> str:
+        raw = (value or "").strip().lower().replace("-", "_").replace(" ", "_")
+        passed = {"pass", "passed", "healthy", "ok", "success", "succeeded", "good", "通过", "健康"}
+        failed = {"fail", "failed", "unhealthy", "error", "bad", "不通过", "不健康", "失败"}
+        if raw in passed:
+            return "PASS"
+        if raw in failed:
+            return "FAIL"
+        raise ValueError("verdict must be PASS or FAIL.")
+
+
+class RolloutTerminateRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    reason: Annotated[
+        Optional[str],
+        Field(
+            default=None,
+            validation_alias=AliasChoices("reason", "message", "note"),
+        ),
+    ] = None
+    requested_by: Annotated[
+        Optional[str],
+        Field(
+            default=None,
+            validation_alias=AliasChoices(
+                "requested_by", "requestedBy", "by", "operator", "actor"
+            ),
+        ),
+    ] = None

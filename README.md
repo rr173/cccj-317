@@ -250,6 +250,118 @@ GET /batches/{id}/reservation
 模拟器（`/simulator/*`）在预约未开始、已结束或运行名额已满时不会失败退出，而是在返回体的 `blocked` 中说明原因。
 
 
+## 分阶段放量计划（Rollout Plan）
+
+值班团队可以把一组**已经创建但尚未领取、尚未结束**的批次按顺序组成放量计划：一个批次对应一个阶段，各阶段资源互不重叠。计划用于“先小批、验证健康、再扩大范围”的发布，并保证后续阶段失败时，先前已经通过的阶段也能按原规则整场回退。
+
+### 计划状态
+
+- 计划 `status`：
+  - `ACTIVE`：仍在分阶段推进（含等待健康结论）。
+  - `ROLLING_BACK`：整场回退进行中。
+  - `SUCCEEDED`：最后一个阶段健康通过，计划成功结案。
+  - `CLOSED_CLEAN` / `CLOSED_RESIDUAL`：整场回退处置完毕，区分完全还原与接受残留。
+- 阶段 `status`：`PENDING`（未开始）、`ACTIVE`（当前可领取阶段）、`AWAITING_HEALTH`（全部操作成功、等待健康结论）、`PASSED`（健康通过）、`FAILED`（健康不通过）、`ROLLING_BACK`、`SKIPPED`（回退时从未执行，无需处置）、`DISPOSED_CLEAN` / `DISPOSED_RESIDUAL`（该阶段已按结果处置完毕）。
+
+### 启动（原子事务）
+
+```bash
+curl -sS -X POST http://localhost:8080/rollout-plans \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "id": "rollout-77",
+    "name": "checkout canary",
+    "stages": [
+      {"batch_id": "release-canary"},
+      {"batch_id": "release-datacenter-a"},
+      {"batch_id": "release-everywhere"}
+    ]
+  }'
+```
+
+启动在**一个 `BEGIN IMMEDIATE` 事务**内完成全部校验与绑定，任一条件不满足都会整体回滚，不留下部分绑定或占用：
+
+1. 至少一个阶段；同一批次不能在计划内重复。
+2. 每个成员批次都存在、未结束（非 `COMPLETED`/`CLOSED_*`）、没有任何已领取操作。
+3. 成员批次没有被其它计划绑定（一个批次同一时刻至多属于一个计划）。
+4. 计划内所有阶段的资源**两两不重叠**（`409 PLAN_RESOURCE_OVERLAP`）。
+5. 计划涉及的每个资源都没有被其它未结束批次或其它计划占用（`409 RESOURCE_OCCUPIED`）。
+
+校验通过后：所有成员批次绑定到计划，并为每个资源写入 `resource_locks` 保留行（状态 `PLAN_RESERVED`，与真实 `HELD` 锁共用同一条部分唯一索引）。**计划启动成功后直到结案，计划外批次不能领取其中任何资源**；计划自身未领取阶段的资源也同样受保护。
+
+### 推进与健康结论
+
+- **只有当前 `ACTIVE` 阶段**的成员批次能新领正向操作，且仍遵守该批次原有的 DAG 依赖、制品退役、预约窗口与值班运行名额规则。其它阶段领取返回 `409 STAGE_NOT_ACTIVE`；计划回退后领取返回 `409 ROLLOUT_PLAN_FORWARD_CLOSED`。
+- 当前阶段全部操作确认成功后，阶段自动进入 `AWAITING_HEALTH`：
+  - 该阶段**不再占用值班运行名额，预约也结束（`ENDED`）**；
+  - 但资源锁与回滚所需制品保护仍然保留；
+  - 后续阶段若有预约，仍按自己的时段执行，并且在实际领取前可以按原规则改约/取消。
+- 健康结论接口对等待中的阶段给出 `PASS` 或 `FAIL`（也接受 `healthy`/`unhealthy`、`通过` 等别名）：
+
+```bash
+curl -sS -X POST http://localhost:8080/rollout-plans/rollout-77/health \
+  -H 'Content-Type: application/json' \
+  -d '{"verdict": "PASS", "decided_by": "oncall-lead", "reason": "metrics nominal"}'
+```
+
+  - `PASS`：开放下一阶段；最后一个阶段通过则计划 `SUCCEEDED`，所有成员批次置为 `COMPLETED` 并释放全部资源锁。
+  - `FAIL`：记录 `FAILED` 并立即进入整场回退。
+- 重复或迟到的健康结论不会推进别的阶段，也不会重复改变结果：没有等待中的阶段时返回 `409 NO_STAGE_AWAITING_HEALTH`；同一阶段结论已记录后，相同结论幂等、冲突结论返回 `409 STAGE_HEALTH_ALREADY_DECIDED`。
+
+### 整场回退
+
+以下任一情况都会进入整场回退（计划 `ROLLING_BACK`）：
+
+- 健康结论 `FAIL`；
+- 正向回报明确 `NOT_EXECUTED`；
+- 值班员调用计划终止接口 `POST /rollout-plans/{id}/terminate`（幂等）。
+
+回退开始后：
+
+1. **不再开放任何新的正向领取**；已经领取但结果未决（含 `UNKNOWN`）的操作仍可继续回报，服务不会把未知当成未执行。
+2. 从未领取的待执行阶段标记为 `SKIPPED`，其待处理操作按原规则记为 `NOT_EXECUTED`（`never_claimed`）。
+3. 已经通过（`PASSED`）的阶段同样要处置：成员批次重新进入回滚，**恢复时使用领取时记录的原版本，即使该版本此后已经退役**（退役不撤销已取得的制品使用权，也不解除回滚保护）。
+4. 处置严格**按阶段从后往前**：后一个阶段未按原规则处置完，前一个阶段不能领取补偿、人工恢复或接受残留，否则返回 `409 ROLLOUT_STAGE_ORDER`。阶段内部仍使用批次原有的补偿、人工确认恢复（`MANUALLY_RESTORED`）或接受残留（`RESIDUAL_ACCEPTED`）规则与 DAG 约束。
+5. 只有全部阶段都确认处置完毕才结案：全部干净处置为 `CLOSED_CLEAN`；任一阶段接受残留为 `CLOSED_RESIDUAL`。每个阶段的执行与处置结果都保留在阶段记录与审计事件中，结案时释放全部资源。
+
+### 不能绕过计划的批次接口
+
+成员批次的既有接口仍可用于领取、回报、补偿、人工处置，但以下动作会被拒绝（`409 BATCH_GOVERNED_BY_ROLLOUT_PLAN`），不能借此单独完成、终止或提前回退成员批次：
+
+- `POST /batches/{id}/complete`
+- `POST /batches/{id}/terminate`
+
+正向领取仍走原接口，但由计划阶段门控；回退顺序由补偿/人工接口上的计划门控强制。未加入任何计划的批次行为完全不变，继续使用本地模拟执行。
+
+### 放量计划 API
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/rollout-plans` | 校验并原子启动一个分阶段放量计划（201） |
+| `GET` | `/rollout-plans` | 列出计划 |
+| `GET` | `/rollout-plans/{plan_id}` | 计划与各阶段状态、保留资源 |
+| `POST` | `/rollout-plans/{plan_id}/health` | 对等待中的阶段记录健康结论 `PASS`/`FAIL` |
+| `POST` | `/rollout-plans/{plan_id}/terminate` | 值班员终止计划，进入整场回退（幂等） |
+| `GET` | `/rollout-plans/{plan_id}/events` | 计划级审计事件 |
+| `POST` | `/simulator/rollout-plans/{plan_id}/run` | 本地模拟执行整个计划（可选 `plan_health` 指定各阶段健康结论） |
+
+以上接口同时提供 `/api/v1` 前缀。批次详情 `GET /batches/{id}` 增加 `rollout_plan` 段（计划 ID、阶段号与阶段状态）；`GET /resources` 中计划保留的资源显示为 `PLAN_RESERVED`。
+
+模拟器示例（让第 2 阶段健康检查失败并自动整场回退）：
+
+```bash
+curl -sS -X POST http://localhost:8080/simulator/rollout-plans/rollout-77/run \
+  -H 'Content-Type: application/json' \
+  -d '{"plan_health": {"2": "FAIL"}}'
+```
+
+### 一致性保证
+
+- 计划的启动、健康结论、终止与每次成员批次写入都在 `BEGIN IMMEDIATE` 事务内完成；资源占用依赖 `resource_locks` 的部分唯一索引，并发启动计划或并发领取不会出现双重占用。
+- 阶段状态、健康结论、资源保留与制品保护均持久化在 SQLite 中并从实时状态推导，服务重启后依然有效。
+- 健康结论与执行回报按阶段/尝试 ID 幂等，重复或迟到请求不会推进其它阶段或重复改变结果。
+
+
 ## 主要 API
 
 核心批次、领取、回报、补偿、人工处置、资源与制品接口同时提供根路径与 `/api/v1` 前缀；模拟器和审计事件目前挂在根路径。批次资源名也支持 `/release-batches/...` 别名。
@@ -288,6 +400,13 @@ GET /batches/{id}/reservation
 | `DELETE` | `/batches/{batch_id}/reservation` | 取消预约 |
 | `GET` | `/reservations?group=...` | 按组列出日历 |
 | `GET` | `/time` | 服务端当前 UTC 分钟 |
+| `POST` | `/rollout-plans` | 创建并原子启动分阶段放量计划 |
+| `GET` | `/rollout-plans` | 列出放量计划 |
+| `GET` | `/rollout-plans/{plan_id}` | 计划与阶段状态、保留资源 |
+| `POST` | `/rollout-plans/{plan_id}/health` | 记录当前等待阶段的健康结论 |
+| `POST` | `/rollout-plans/{plan_id}/terminate` | 终止计划并进入整场回退 |
+| `GET` | `/rollout-plans/{plan_id}/events` | 计划级审计事件 |
+| `POST` | `/simulator/rollout-plans/{plan_id}/run` | 本地模拟整个放量计划 |
 | `POST` | `/simulator/batches/{batch_id}/run-forward` | 本地模拟正向执行 |
 | `POST` | `/simulator/batches/{batch_id}/run-compensation` | 本地模拟补偿 |
 | `POST` | `/simulator/batches/{batch_id}/run-all` | 正向+补偿一站式模拟 |
@@ -511,3 +630,5 @@ curl -sS -X POST \
 - 服务可以多进程访问同一个 SQLite 文件；写事务和 `busy_timeout` 负责串行化。
 - 批次关闭后锁释放，但锁历史和事件保留，便于审计“谁在何时接受了残留”。
 - 预约时间全部按 UTC 整分钟计算，区间为 `[start, end)`；服务内部用 Unix 分钟整数运算。
+- 放量计划的绑定与资源保留落在 `rollout_plans`/`rollout_stages`/`rollout_plan_resources` 表；资源保留复用 `resource_locks`（`PLAN_RESERVED` 状态）并共用其部分唯一索引，因此计划保留与真实领取互斥，崩溃/重启后仍然有效。
+- 计划不复制批次状态机：领取、回报、补偿、人工恢复与残留接受仍由批次接口和既有规则处理，计划只负责阶段门控、健康结论与回退顺序。

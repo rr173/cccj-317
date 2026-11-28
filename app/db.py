@@ -297,6 +297,59 @@ CREATE INDEX IF NOT EXISTS idx_artifact_claims_target
 
 CREATE INDEX IF NOT EXISTS idx_artifact_claims_original
     ON artifact_claims(original_version_id);
+
+-- ---------------------------------------------------------------------
+-- Staged rollout plans (canary/phased rollout across existing batches)
+-- ---------------------------------------------------------------------
+-- A rollout plan orders a set of not-yet-claimed, unfinished batches into
+-- stages.  Starting a plan binds every member batch exclusively to it and
+-- reserves every resource the plan touches (resource_locks rows in
+-- PLAN_RESERVED state share the same partial unique index as real HELD locks,
+-- so no other batch can claim them while a plan is open).
+
+CREATE TABLE IF NOT EXISTS rollout_plans (
+    id TEXT PRIMARY KEY,
+    name TEXT,
+    status TEXT NOT NULL,             -- ACTIVE | ROLLING_BACK | SUCCEEDED | CLOSED_CLEAN | CLOSED_RESIDUAL
+    closure_kind TEXT,
+    terminate_reason TEXT,
+    requested_by TEXT,
+    created_by TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    closed_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS rollout_stages (
+    id TEXT PRIMARY KEY,
+    plan_id TEXT NOT NULL REFERENCES rollout_plans(id) ON DELETE CASCADE,
+    stage_no INTEGER NOT NULL,
+    batch_id TEXT NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
+    status TEXT NOT NULL,             -- PENDING | ACTIVE | AWAITING_HEALTH | PASSED | FAILED | ROLLING_BACK | SKIPPED | DISPOSED_CLEAN | DISPOSED_RESIDUAL
+    health_verdict TEXT,              -- PASS | FAIL (recorded once)
+    health_reason TEXT,
+    health_decided_by TEXT,
+    health_decided_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(plan_id, stage_no),
+    UNIQUE(batch_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_rollout_stages_plan
+    ON rollout_stages(plan_id, stage_no);
+
+CREATE TABLE IF NOT EXISTS rollout_plan_resources (
+    plan_id TEXT NOT NULL REFERENCES rollout_plans(id) ON DELETE CASCADE,
+    resource_name TEXT NOT NULL,
+    stage_no INTEGER NOT NULL,
+    batch_id TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    PRIMARY KEY (plan_id, resource_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_rollout_plan_resources_name
+    ON rollout_plan_resources(resource_name);
 """
 
 
@@ -330,6 +383,11 @@ _ADDED_COLUMNS = {
         # NULL means the operation was created without pinning an artifact
         # version; such operations never change any artifact state.
         "artifact_version": "TEXT",
+    },
+    "events": {
+        # Plan-level audit events carry the rollout plan id while batch_id
+        # stays NULL; batch-level events keep the existing columns.
+        "plan_id": "TEXT",
     },
 }
 
