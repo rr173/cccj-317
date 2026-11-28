@@ -66,6 +66,21 @@ class OperationSpec(BaseModel):
             ),
         ),
     ] = False
+    artifact_version: Annotated[
+        Optional[str],
+        Field(
+            default=None,
+            validation_alias=AliasChoices(
+                "artifact_version",
+                "artifact_version_id",
+                "artifact",
+                "artifact_id",
+                "version_id",
+                "release_version",
+                "artifact_ref",
+            ),
+        ),
+    ] = None
 
     @field_validator("name", "resource_name")
     @classmethod
@@ -74,6 +89,14 @@ class OperationSpec(BaseModel):
         if not value:
             raise ValueError("must not be empty")
         return value
+
+    @field_validator("artifact_version")
+    @classmethod
+    def strip_artifact(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        value = value.strip()
+        return value or None
 
     @field_validator("depends_on", mode="before")
     @classmethod
@@ -105,6 +128,146 @@ class OperationSpec(BaseModel):
                     normalized.append(item)
             return normalized
         return value
+
+
+ARTIFACT_VERSION_PATTERN = r"^[A-Za-z0-9_.:@+-]+$"
+
+
+class ArtifactRegister(BaseModel):
+    """Register an immutable artifact version in the local catalog.
+
+    A version id is never reusable: once registered (even after retirement and
+    simulated reclamation) the same id cannot be registered again.
+    """
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    version_id: Annotated[
+        str,
+        Field(
+            min_length=1,
+            max_length=200,
+            validation_alias=AliasChoices(
+                "version_id",
+                "id",
+                "version",
+                "artifact_version",
+                "artifact_version_id",
+                "artifact_id",
+                "key",
+            ),
+        ),
+    ]
+    name: Annotated[
+        Optional[str],
+        Field(
+            default=None,
+            validation_alias=AliasChoices("name", "label", "description", "title"),
+        ),
+    ] = None
+    depends_on: Annotated[
+        List[str],
+        Field(
+            default_factory=list,
+            validation_alias=AliasChoices(
+                "depends_on",
+                "dependencies",
+                "depends",
+                "requires",
+                "prerequisites",
+                "based_on",
+                "parent_versions",
+            ),
+        ),
+    ]
+
+    @field_validator("version_id")
+    @classmethod
+    def strip_version(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be empty")
+        import re as _re
+
+        if not _re.fullmatch(ARTIFACT_VERSION_PATTERN, value):
+            raise ValueError(
+                "must contain only letters, digits and _ . : @ + - (no '/')"
+            )
+        return value
+
+    @field_validator("depends_on", mode="before")
+    @classmethod
+    def _deps_to_list(cls, value: Any) -> Any:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, (list, tuple)):
+            normalized: list[Any] = []
+            for item in value:
+                if isinstance(item, dict):
+                    for key in (
+                        "version_id",
+                        "version",
+                        "id",
+                        "artifact_version",
+                        "artifact_version_id",
+                        "artifact_id",
+                        "name",
+                    ):
+                        if key in item and item[key] is not None:
+                            normalized.append(item[key])
+                            break
+                    else:
+                        raise ValueError("dependency object is missing a version id")
+                else:
+                    normalized.append(item)
+            return normalized
+        return value
+
+    @field_validator("depends_on")
+    @classmethod
+    def strip_deps(cls, value: List[str]) -> List[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for dep in value:
+            dep = str(dep).strip()
+            if not dep:
+                continue
+            if dep in seen:
+                continue
+            seen.add(dep)
+            cleaned.append(dep)
+        return cleaned
+
+
+class ArtifactActionRequest(BaseModel):
+    """Body for retire / simulated reclaim operations."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    acted_by: Annotated[
+        Optional[str],
+        Field(
+            default="human",
+            validation_alias=AliasChoices(
+                "acted_by",
+                "retired_by",
+                "reclaimed_by",
+                "accepted_by",
+                "by",
+                "operator",
+                "requested_by",
+            ),
+        ),
+    ] = "human"
+    note: Annotated[
+        Optional[str],
+        Field(
+            default=None,
+            validation_alias=AliasChoices("note", "reason", "message", "comment"),
+        ),
+    ] = None
 
 
 class BatchCreate(BaseModel):

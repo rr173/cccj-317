@@ -10,6 +10,8 @@ from fastapi.responses import JSONResponse
 
 from .models import (
     AcceptResidualRequest,
+    ArtifactActionRequest,
+    ArtifactRegister,
     BatchCreate,
     ClaimRequest,
     ManualActionRequest,
@@ -279,6 +281,44 @@ def create_app(
         return service.report_compensation(attempt_id, payload)
 
     # ------------------------------------------------------------------
+    # Artifacts: registration, retirement and simulated reclamation
+    # ------------------------------------------------------------------
+
+    @app.post("/artifacts", status_code=201)
+    def register_artifact(payload: ArtifactRegister) -> dict[str, Any]:
+        return service.register_artifact(payload)
+
+    @app.get("/artifacts")
+    def list_artifacts(
+        retired: Optional[bool] = None,
+        reclaimed: Optional[bool] = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        return service.list_artifacts(
+            retired=retired, reclaimed=reclaimed, limit=limit
+        )
+
+    @app.get("/artifacts/{version_id}")
+    def get_artifact(version_id: str) -> dict[str, Any]:
+        return service.get_artifact(version_id)
+
+    @app.post("/artifacts/{version_id}/retire")
+    def retire_artifact(
+        version_id: str, payload: Optional[ArtifactActionRequest] = None
+    ) -> dict[str, Any]:
+        return service.retire_artifact(version_id, payload)
+
+    @app.post("/artifacts/{version_id}/reclaim")
+    def reclaim_artifact(
+        version_id: str, payload: Optional[ArtifactActionRequest] = None
+    ) -> dict[str, Any]:
+        return service.reclaim_artifact(version_id, payload)
+
+    @app.get("/artifacts/{version_id}/reclaim-blockers")
+    def artifact_reclaim_blockers(version_id: str) -> dict[str, Any]:
+        return service.artifact_reclamation_blockers(version_id)
+
+    # ------------------------------------------------------------------
     # Resources
     # ------------------------------------------------------------------
 
@@ -456,6 +496,40 @@ def create_app(
     @v1.get("/resources")
     def v1_resources(all: bool = False) -> list[dict[str, Any]]:  # noqa: A002
         return service.list_resources(all)
+
+    @v1.post("/artifacts", status_code=201)
+    def v1_register_artifact(payload: ArtifactRegister) -> dict[str, Any]:
+        return service.register_artifact(payload)
+
+    @v1.get("/artifacts")
+    def v1_list_artifacts(
+        retired: Optional[bool] = None,
+        reclaimed: Optional[bool] = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        return service.list_artifacts(
+            retired=retired, reclaimed=reclaimed, limit=limit
+        )
+
+    @v1.get("/artifacts/{version_id}")
+    def v1_get_artifact(version_id: str) -> dict[str, Any]:
+        return service.get_artifact(version_id)
+
+    @v1.post("/artifacts/{version_id}/retire")
+    def v1_retire_artifact(
+        version_id: str, payload: Optional[ArtifactActionRequest] = None
+    ) -> dict[str, Any]:
+        return service.retire_artifact(version_id, payload)
+
+    @v1.post("/artifacts/{version_id}/reclaim")
+    def v1_reclaim_artifact(
+        version_id: str, payload: Optional[ArtifactActionRequest] = None
+    ) -> dict[str, Any]:
+        return service.reclaim_artifact(version_id, payload)
+
+    @v1.get("/artifacts/{version_id}/reclaim-blockers")
+    def v1_artifact_reclaim_blockers(version_id: str) -> dict[str, Any]:
+        return service.artifact_reclamation_blockers(version_id)
 
     @v1.get("/time")
     def v1_time() -> dict[str, Any]:

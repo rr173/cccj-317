@@ -14,6 +14,8 @@ from typing import Any, Callable, Iterable, Optional
 from .db import connect, init_db, resolve_database_path
 from .models import (
     AcceptResidualRequest,
+    ArtifactActionRequest,
+    ArtifactRegister,
     BatchCreate,
     ClaimRequest,
     DutyWindowSpec,
@@ -63,6 +65,13 @@ COMP_UNSUPPORTED = "UNSUPPORTED"
 
 CLEAN_RESTORATION_STATES = {COMP_SUCCEEDED, COMP_MANUAL_RESTORED}
 SETTLED_SUCCESS_STATES = CLEAN_RESTORATION_STATES | {COMP_RESIDUAL_ACCEPTED}
+
+# Artifact protection reasons (why a retired version cannot be reclaimed).
+PROTECT_EFFECTIVE = "effective_version"            # still the resource's live version
+PROTECT_CLAIM_IN_FLIGHT = "claim_in_flight"        # target or original of an undecided claim
+PROTECT_ORIGINAL_RETAINED = "original_retained"    # rollback source kept after a decided result
+PROTECT_ROLLBACK_SOURCE = "rollback_source"        # original kept while a rollback is still possible
+PROTECT_INDIRECT = "indirect_dependency"           # root cause is an indirect dependency
 
 # Reservation states
 RES_ACTIVE = "ACTIVE"          # booked, not yet claimed
@@ -416,6 +425,37 @@ class ReleaseService:
             if existing:
                 raise ApiError(409, "BATCH_EXISTS", f"Batch {batch_id!r} already exists.")
 
+            # Pinning a version is validated at creation time: the version must
+            # already be registered and must not have been retired (directly or
+            # through a transitive dependency).  NULL means "no artifact change"
+            # and is never checked against the catalog.  Registering/batching
+            # does not yet take a usage right; that happens at the first
+            # successful positive claim.
+            artifact_refs = {
+                op.name: op.artifact_version
+                for op in spec.operations
+                if op.artifact_version is not None
+            }
+            for op_name, version_id in artifact_refs.items():
+                self._require_usable_artifact(conn, version_id, operation=op_name)
+                dependency_blockers = [
+                    item
+                    for item in self._artifact_claim_blockers(conn, version_id)
+                    if item.get("indirect")
+                ]
+                if dependency_blockers:
+                    raise ApiError(
+                        409,
+                        "ARTIFACT_RETIRED",
+                        "A transitive dependency of the pinned version is retired; "
+                        "the version cannot be installed.",
+                        {
+                            "operation": op_name,
+                            "target_version_id": version_id,
+                            "blockers": dependency_blockers,
+                        },
+                    )
+
             if spec.oncall_group:
                 self._group_row(conn, spec.oncall_group)
                 if not spec.operations:
@@ -452,8 +492,9 @@ class ReleaseService:
                     """
                     INSERT INTO operations
                       (id, batch_id, name, resource_name, position, compensatable,
-                       forward_status, compensation_status, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       artifact_version, forward_status, compensation_status,
+                       created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         op_id,
@@ -462,6 +503,7 @@ class ReleaseService:
                         op.resource_name,
                         position,
                         1 if op.compensatable else 0,
+                        op.artifact_version,
                         PENDING,
                         COMP_NOT_STARTED,
                         ts,
@@ -1938,6 +1980,52 @@ class ReleaseService:
     # Forward execution claims and reports
     # ------------------------------------------------------------------
 
+    def _record_artifact_claim(
+        self,
+        conn: sqlite3.Connection,
+        batch: sqlite3.Row,
+        op: sqlite3.Row,
+        attempt_id: str,
+        ts: str,
+    ) -> dict[str, Any]:
+        """Take the usage right at a new successful claim, not at booking time."""
+
+        original_version = self._effective_version_id(conn, op["resource_name"])
+        conn.execute(
+            """
+            INSERT INTO artifact_claims
+              (attempt_id, batch_id, operation_id, target_version_id,
+               original_version_id, claimed_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                attempt_id,
+                batch["id"],
+                op["id"],
+                op["artifact_version"],
+                original_version,
+                ts,
+            ),
+        )
+        self._event(
+            conn,
+            batch["id"],
+            op["id"],
+            "artifact_usage_acquired",
+            {
+                "attempt_id": attempt_id,
+                "resource_name": op["resource_name"],
+                "target_version_id": op["artifact_version"],
+                "original_version_id": original_version,
+            },
+        )
+        return {
+            "resource_name": op["resource_name"],
+            "target_version_id": op["artifact_version"],
+            "original_version_id": original_version,
+            "protected": True,
+        }
+
     def claim_forward(
         self, batch_ref: str, op_ref: str, req: Optional[ClaimRequest] = None
     ) -> dict[str, Any]:
@@ -1960,6 +2048,7 @@ class ReleaseService:
                             "ATTEMPT_ID_IN_USE",
                             "Attempt id is already used by another operation.",
                         )
+                    # A replayed claim must never re-acquire a usage right.
                     return self._claim_response(conn, batch["id"], existing["id"], idempotent=True)
 
             if batch["status"] != ACTIVE:
@@ -1977,6 +2066,27 @@ class ReleaseService:
                     "Operation has already been claimed or has a terminal/unknown result.",
                     {"forward_status": op["forward_status"]},
                 )
+
+            # A new install may not use a retired version, and that prohibition
+            # also applies to retired transitive dependencies.  A version that
+            # was retired *after* a successful claim keeps today's usage right;
+            # only new claims are turned away.
+            if op["artifact_version"]:
+                artifact_blockers = self._artifact_claim_blockers(
+                    conn, op["artifact_version"]
+                )
+                if artifact_blockers:
+                    raise ApiError(
+                        409,
+                        "ARTIFACT_RETIRED",
+                        "The target artifact version, or one of its dependencies, "
+                        "is retired and cannot be installed by a new claim.",
+                        {
+                            "operation": op["name"],
+                            "target_version_id": op["artifact_version"],
+                            "blockers": artifact_blockers,
+                        },
+                    )
 
             graph = self._graph(conn, batch["id"])
             blockers = [
@@ -2064,6 +2174,12 @@ class ReleaseService:
                 "UPDATE operations SET forward_status = ?, updated_at = ? WHERE id = ?",
                 (CLAIMED, ts, op["id"]),
             )
+            # Only a *new* successful positive claim takes a usage right.  The
+            # target version is the one pinned at batch creation; the original
+            # is the resource's most recently confirmed effective version.
+            artifact_claim = None
+            if op["artifact_version"]:
+                artifact_claim = self._record_artifact_claim(conn, batch, op, attempt_id, ts)
             self._event(
                 conn,
                 batch["id"],
@@ -2071,7 +2187,10 @@ class ReleaseService:
                 "forward_claimed",
                 {"attempt_id": attempt_id, "executor_ref": req.executor_ref},
             )
-            return self._claim_response(conn, batch["id"], attempt_id, status_code=201)
+            response = self._claim_response(conn, batch["id"], attempt_id, status_code=201)
+            if artifact_claim is not None:
+                response["artifact_usage"] = artifact_claim
+            return response
 
     def report_forward(self, attempt_id: str, req: ReportRequest) -> dict[str, Any]:
         outcome = parse_forward_outcome(req)
@@ -2947,6 +3066,697 @@ class ReleaseService:
             conn.close()
 
     # ------------------------------------------------------------------
+    # Artifact catalog: registration, retirement, simulated reclamation
+    # ------------------------------------------------------------------
+    #
+    # The service only simulates the artifact store.  A registered version id
+    # is never reusable.  Retirement forbids *new* installs (directly or via a
+    # transitive dependency) but never revokes a usage right already taken by
+    # a successful claim.  Protection is *derived* from live batch/attempt
+    # state on every read, so it survives process restarts and cannot be
+    # dropped by replaying a claim or a report.
+
+    def _artifact_row(
+        self, conn: sqlite3.Connection, version_id: str
+    ) -> Optional[sqlite3.Row]:
+        return conn.execute(
+            "SELECT * FROM artifacts WHERE version_id = ?", (version_id,)
+        ).fetchone()
+
+    def _require_artifact(
+        self, conn: sqlite3.Connection, version_id: str
+    ) -> sqlite3.Row:
+        row = self._artifact_row(conn, version_id)
+        if row is None:
+            raise ApiError(
+                404,
+                "ARTIFACT_NOT_FOUND",
+                f"Artifact version {version_id!r} is not registered.",
+                {"version_id": version_id},
+            )
+        return row
+
+    @staticmethod
+    def _artifact_is_retired(row: sqlite3.Row) -> bool:
+        return row["retired_at"] is not None or row["reclaimed_at"] is not None
+
+    def _require_usable_artifact(
+        self,
+        conn: sqlite3.Connection,
+        version_id: str,
+        *,
+        operation: Optional[str] = None,
+    ) -> sqlite3.Row:
+        row = self._require_artifact(conn, version_id)
+        if self._artifact_is_retired(row):
+            raise ApiError(
+                409,
+                "ARTIFACT_RETIRED",
+                "A retired artifact version cannot be used by a new install.",
+                {
+                    "version_id": version_id,
+                    "operation": operation,
+                    "retired_at": row["retired_at"],
+                    "reclaimed_at": row["reclaimed_at"],
+                },
+            )
+        return row
+
+    def _artifact_direct_dependencies(
+        self, conn: sqlite3.Connection, version_id: str
+    ) -> list[str]:
+        return [
+            row["depends_on_version_id"]
+            for row in conn.execute(
+                "SELECT depends_on_version_id FROM artifact_dependencies "
+                "WHERE version_id = ? ORDER BY depends_on_version_id",
+                (version_id,),
+            ).fetchall()
+        ]
+
+    def _artifact_transitive_dependencies(
+        self, conn: sqlite3.Connection, version_id: str
+    ) -> list[str]:
+        seen: set[str] = set()
+        stack = list(self._artifact_direct_dependencies(conn, version_id))
+        while stack:
+            current = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            stack.extend(self._artifact_direct_dependencies(conn, current))
+        return sorted(seen)
+
+    def _artifact_direct_dependents(
+        self, conn: sqlite3.Connection, version_id: str
+    ) -> list[str]:
+        return [
+            row["version_id"]
+            for row in conn.execute(
+                "SELECT version_id FROM artifact_dependencies "
+                "WHERE depends_on_version_id = ? ORDER BY version_id",
+                (version_id,),
+            ).fetchall()
+        ]
+
+    def _artifact_claim_blockers(
+        self, conn: sqlite3.Connection, version_id: str
+    ) -> list[dict[str, Any]]:
+        """Why a version cannot be installed by a *new* claim.
+
+        Includes transitive dependencies: a new install must not pull in a
+        retired version indirectly.
+        """
+
+        row = self._artifact_row(conn, version_id)
+        if row is None:
+            return [
+                {
+                    "version_id": version_id,
+                    "reason": "not_registered",
+                    "indirect": False,
+                }
+            ]
+        blockers: list[dict[str, Any]] = []
+        if self._artifact_is_retired(row):
+            blockers.append(
+                {
+                    "version_id": version_id,
+                    "reason": "reclaimed" if row["reclaimed_at"] else "retired",
+                    "indirect": False,
+                    "retired_at": row["retired_at"],
+                    "reclaimed_at": row["reclaimed_at"],
+                }
+            )
+        for dep in self._artifact_transitive_dependencies(conn, version_id):
+            dep_row = self._artifact_row(conn, dep)
+            if dep_row is not None and self._artifact_is_retired(dep_row):
+                blockers.append(
+                    {
+                        "version_id": dep,
+                        "reason": "reclaimed" if dep_row["reclaimed_at"] else "retired",
+                        "indirect": True,
+                        "required_by": version_id,
+                        "retired_at": dep_row["retired_at"],
+                        "reclaimed_at": dep_row["reclaimed_at"],
+                    }
+                )
+        return blockers
+
+    # -- effective versions -------------------------------------------------
+
+    def _artifact_claims_for_resource(
+        self, conn: sqlite3.Connection, resource_name: str
+    ) -> list[sqlite3.Row]:
+        return conn.execute(
+            """
+            SELECT c.*, o.name AS operation_name, o.forward_status,
+                   o.compensation_status, b.status AS batch_status
+              FROM artifact_claims c
+              JOIN operations o ON o.id = c.operation_id
+              JOIN batches b ON b.id = c.batch_id
+             WHERE o.resource_name = ?
+             ORDER BY c.claimed_at ASC, c.rowid ASC
+            """,
+            (resource_name,),
+        ).fetchall()
+
+    def _effective_version_id(
+        self, conn: sqlite3.Connection, resource_name: str
+    ) -> Optional[str]:
+        """Fold the resource's claim history into its confirmed effective version.
+
+        Only an explicitly successful install changes the version.  A clean
+        restoration (compensation/manual restore) puts the original back.  A
+        not-executed or still-undecided claim never changes it.  A residual
+        acceptance keeps the target installed.
+        """
+
+        claims = self._artifact_claims_for_resource(conn, resource_name)
+        if not claims:
+            return None
+        current = claims[0]["original_version_id"]
+        for claim in claims:
+            if claim["forward_status"] != SUCCEEDED:
+                continue
+            if claim["compensation_status"] in CLEAN_RESTORATION_STATES:
+                current = claim["original_version_id"]
+            else:
+                current = claim["target_version_id"]
+        return current
+
+    def _effective_artifact_row(
+        self, conn: sqlite3.Connection, resource_name: str
+    ) -> Optional[sqlite3.Row]:
+        version_id = self._effective_version_id(conn, resource_name)
+        if version_id is None:
+            return None
+        return self._artifact_row(conn, version_id)
+
+    def _resource_names_known(
+        self, conn: sqlite3.Connection
+    ) -> list[str]:
+        return [
+            row["resource_name"]
+            for row in conn.execute(
+                "SELECT DISTINCT resource_name FROM operations ORDER BY resource_name"
+            ).fetchall()
+        ]
+
+    # -- protection ---------------------------------------------------------
+
+    def _artifact_protection_map(
+        self, conn: sqlite3.Connection
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Compute every protected version and the concrete reason for it."""
+
+        direct: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+        def add(version_id: Optional[str], item: dict[str, Any]) -> None:
+            if not version_id:
+                return
+            if item not in direct[version_id]:
+                direct[version_id].append(item)
+
+        # 1. The effective version of each resource stays protected even after
+        #    its batch ends, until a later operation replaces it.
+        for resource_name in self._resource_names_known(conn):
+            version_id = self._effective_version_id(conn, resource_name)
+            if version_id:
+                add(
+                    version_id,
+                    {
+                        "reason": PROTECT_EFFECTIVE,
+                        "resource_name": resource_name,
+                        "detail": "resource's current effective version",
+                    },
+                )
+
+        # 2. Live release operations: undecided claims protect target and
+        #    original; a success protects the rollback source; a clean restore
+        #    leaves only the original.
+        claim_rows = conn.execute(
+            """
+            SELECT c.target_version_id, c.original_version_id,
+                   o.name AS operation_name, o.resource_name,
+                   o.forward_status, o.compensation_status,
+                   b.id AS batch_id, b.status AS batch_status
+              FROM artifact_claims c
+              JOIN operations o ON o.id = c.operation_id
+              JOIN batches b ON b.id = c.batch_id
+            """
+        ).fetchall()
+        for row in claim_rows:
+            if row["batch_status"] in TERMINAL_BATCH_STATUSES:
+                # Terminal batches only contribute through the effective-version
+                # rule above, so a replaced target stops being protected.
+                continue
+            context = {
+                "operation_name": row["operation_name"],
+                "batch_id": row["batch_id"],
+                "resource_name": row["resource_name"],
+            }
+            forward = row["forward_status"]
+            if forward in {CLAIMED, UNKNOWN}:
+                add(
+                    row["target_version_id"],
+                    {
+                        "reason": PROTECT_CLAIM_IN_FLIGHT,
+                        "role": "target",
+                        **context,
+                    },
+                )
+                add(
+                    row["original_version_id"],
+                    {
+                        "reason": PROTECT_CLAIM_IN_FLIGHT,
+                        "role": "original",
+                        **context,
+                    },
+                )
+            elif forward == NOT_EXECUTED:
+                add(
+                    row["original_version_id"],
+                    {
+                        "reason": PROTECT_ORIGINAL_RETAINED,
+                        "role": "original",
+                        **context,
+                    },
+                )
+            elif forward == SUCCEEDED:
+                if row["compensation_status"] in CLEAN_RESTORATION_STATES:
+                    add(
+                        row["original_version_id"],
+                        {
+                            "reason": PROTECT_ORIGINAL_RETAINED,
+                            "role": "original_restored",
+                            **context,
+                        },
+                    )
+                elif row["compensation_status"] == COMP_RESIDUAL_ACCEPTED:
+                    # Acceptance confirms the target is still effective; the
+                    # effective-version rule already keeps it protected.
+                    continue
+                elif row["batch_status"] in TERMINAL_BATCH_STATUSES:
+                    # The batch ended successfully: a rollback is no longer
+                    # possible, so only the now-effective target is protected.
+                    continue
+                else:
+                    add(
+                        row["original_version_id"],
+                        {
+                            "reason": PROTECT_ROLLBACK_SOURCE,
+                            "role": "original",
+                            **context,
+                        },
+                    )
+
+        # 3. An unclaimed operation in an active batch may still be installed.
+        #    It is not protected yet: it has not taken a usage right, and
+        #    retirement rejects that later claim.  Reclamation is allowed; the
+        #    pending release shows up as a claim blocker on the target version.
+
+        # 4. All protections extend to transitive artifact dependencies.
+        reasons: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for version_id, items in direct.items():
+            for item in items:
+                reasons[version_id].append(dict(item))
+        for version_id, items in direct.items():
+            for dependency in self._artifact_transitive_dependencies(conn, version_id):
+                for item in items:
+                    indirect = {
+                        "reason": PROTECT_INDIRECT,
+                        "role": "dependency",
+                        "required_by_version": version_id,
+                        "root_reason": item["reason"],
+                    }
+                    for key in ("operation_name", "batch_id", "resource_name"):
+                        if item.get(key) is not None:
+                            indirect[key] = item[key]
+                    if indirect not in reasons[dependency]:
+                        reasons[dependency].append(indirect)
+        return dict(reasons)
+
+    def _version_reclaim_protection(
+        self, conn: sqlite3.Connection, version_id: str
+    ) -> list[dict[str, Any]]:
+        return self._artifact_protection_map(conn).get(version_id, [])
+
+    # -- registration -------------------------------------------------------
+
+    def register_artifact(self, spec: ArtifactRegister) -> dict[str, Any]:
+        version_id = spec.version_id
+        with self.transaction() as conn:
+            if self._artifact_row(conn, version_id) is not None:
+                raise ApiError(
+                    409,
+                    "ARTIFACT_ALREADY_REGISTERED",
+                    "Version ids are never reusable; this version is already registered.",
+                    {"version_id": version_id},
+                )
+            for dependency in spec.depends_on:
+                if dependency == version_id:
+                    raise ApiError(
+                        422,
+                        "SELF_DEPENDENCY",
+                        "A version cannot depend on itself.",
+                        {"version_id": version_id},
+                    )
+                dep_row = self._artifact_row(conn, dependency)
+                if dep_row is None:
+                    raise ApiError(
+                        422,
+                        "ARTIFACT_DEPENDENCY_NOT_REGISTERED",
+                        "A new version may only depend on already registered versions.",
+                        {"version_id": version_id, "dependency": dependency},
+                    )
+                if self._artifact_is_retired(dep_row):
+                    raise ApiError(
+                        409,
+                        "ARTIFACT_DEPENDENCY_RETIRED",
+                        "A new version may only depend on versions that are not retired.",
+                        {
+                            "version_id": version_id,
+                            "dependency": dependency,
+                            "retired_at": dep_row["retired_at"],
+                            "reclaimed_at": dep_row["reclaimed_at"],
+                        },
+                    )
+
+            ts = self._now_iso()
+            conn.execute(
+                """
+                INSERT INTO artifacts
+                  (version_id, name, created_at, updated_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (version_id, spec.name, ts, ts),
+            )
+            for dependency in spec.depends_on:
+                conn.execute(
+                    """
+                    INSERT INTO artifact_dependencies
+                      (version_id, depends_on_version_id, created_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (version_id, dependency, ts),
+                )
+            self._event(
+                conn,
+                None,
+                None,
+                "artifact_registered",
+                {"version_id": version_id, "depends_on": spec.depends_on},
+            )
+            return self._artifact_detail(conn, version_id)
+
+    def list_artifacts(
+        self,
+        *,
+        retired: Optional[bool] = None,
+        reclaimed: Optional[bool] = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            protection = self._artifact_protection_map(conn)
+            rows = conn.execute(
+                "SELECT * FROM artifacts ORDER BY created_at, rowid LIMIT ?",
+                (max(1, min(limit, 2000)),),
+            ).fetchall()
+            result = []
+            for row in rows:
+                is_retired = row["retired_at"] is not None
+                is_reclaimed = row["reclaimed_at"] is not None
+                if retired is not None and is_retired != retired:
+                    continue
+                if reclaimed is not None and is_reclaimed != reclaimed:
+                    continue
+                result.append(
+                    self._artifact_summary(row, protection.get(row["version_id"], []))
+                )
+            return result
+        finally:
+            conn.close()
+
+    def get_artifact(self, version_id: str) -> dict[str, Any]:
+        conn = self._connect()
+        try:
+            self._require_artifact(conn, version_id)
+            return self._artifact_detail(conn, version_id)
+        finally:
+            conn.close()
+
+    # -- retirement ---------------------------------------------------------
+
+    def retire_artifact(
+        self,
+        version_id: str,
+        req: Optional[ArtifactActionRequest] = None,
+    ) -> dict[str, Any]:
+        req = req or ArtifactActionRequest()
+        with self.transaction() as conn:
+            row = self._require_artifact(conn, version_id)
+            if row["reclaimed_at"] is not None:
+                raise ApiError(
+                    409,
+                    "ARTIFACT_ALREADY_RECLAIMED",
+                    "A reclaimed version is already gone from the simulated store.",
+                    {"version_id": version_id, "reclaimed_at": row["reclaimed_at"]},
+                )
+            already_retired = row["retired_at"] is not None
+            if not already_retired:
+                ts = self._now_iso()
+                conn.execute(
+                    """
+                    UPDATE artifacts
+                       SET retired_at = ?, retired_by = ?, retirement_note = ?,
+                           updated_at = ?
+                     WHERE version_id = ? AND retired_at IS NULL
+                    """,
+                    (ts, req.acted_by or "human", req.note, ts, version_id),
+                )
+                self._event(
+                    conn,
+                    None,
+                    None,
+                    "artifact_retired",
+                    {"version_id": version_id, "by": req.acted_by, "note": req.note},
+                )
+            detail = self._artifact_detail(conn, version_id)
+            detail["already_retired"] = already_retired
+            return detail
+
+    # -- simulated reclamation ---------------------------------------------
+
+    def reclaim_artifact(
+        self,
+        version_id: str,
+        req: Optional[ArtifactActionRequest] = None,
+    ) -> dict[str, Any]:
+        req = req or ArtifactActionRequest()
+        with self.transaction() as conn:
+            row = self._require_artifact(conn, version_id)
+            if row["reclaimed_at"] is not None:
+                # Retrying does not create a second record or change anything.
+                detail = self._artifact_detail(conn, version_id)
+                detail["already_reclaimed"] = True
+                return detail
+            if row["retired_at"] is None:
+                raise ApiError(
+                    409,
+                    "ARTIFACT_NOT_RETIRED",
+                    "Only a retired version can be reclaimed.",
+                    {"version_id": version_id},
+                )
+            protection = self._version_reclaim_protection(conn, version_id)
+            if protection:
+                raise ApiError(
+                    409,
+                    "ARTIFACT_PROTECTED",
+                    "The version is still in use and cannot be reclaimed.",
+                    {
+                        "version_id": version_id,
+                        "blockers": protection,
+                        "protected_resources": sorted(
+                            {
+                                item["resource_name"]
+                                for item in protection
+                                if item.get("resource_name")
+                            }
+                        ),
+                        "protected_releases": sorted(
+                            {
+                                item["batch_id"]
+                                for item in protection
+                                if item.get("batch_id")
+                            }
+                        ),
+                    },
+                )
+
+            ts = self._now_iso()
+            reclamation_id = new_id("recl")
+            conn.execute(
+                """
+                INSERT INTO artifact_reclamations
+                  (id, version_id, reclaimed_by, note, reclaimed_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (reclamation_id, version_id, req.acted_by or "human", req.note, ts),
+            )
+            conn.execute(
+                """
+                UPDATE artifacts
+                   SET reclaimed_at = ?, reclaimed_by = ?, reclaim_note = ?,
+                       updated_at = ?
+                 WHERE version_id = ? AND reclaimed_at IS NULL
+                """,
+                (ts, req.acted_by or "human", req.note, ts, version_id),
+            )
+            self._event(
+                conn,
+                None,
+                None,
+                "artifact_reclaimed",
+                {
+                    "version_id": version_id,
+                    "reclamation_id": reclamation_id,
+                    "by": req.acted_by,
+                    "note": req.note,
+                    "simulated": True,
+                },
+            )
+            detail = self._artifact_detail(conn, version_id)
+            detail["reclamation_id"] = reclamation_id
+            detail["already_reclaimed"] = False
+            return detail
+
+    def artifact_reclamation_blockers(self, version_id: str) -> dict[str, Any]:
+        conn = self._connect()
+        try:
+            row = self._require_artifact(conn, version_id)
+            protection = self._version_reclaim_protection(conn, version_id)
+            return {
+                "version_id": version_id,
+                "retired": row["retired_at"] is not None,
+                "reclaimed": row["reclaimed_at"] is not None,
+                "protected": bool(protection),
+                "reclaimable": (
+                    row["retired_at"] is not None
+                    and row["reclaimed_at"] is None
+                    and not protection
+                ),
+                "blockers": protection,
+            }
+        finally:
+            conn.close()
+
+    # -- serialization ------------------------------------------------------
+
+    def _artifact_summary(
+        self, row: sqlite3.Row, protection: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        retired = row["retired_at"] is not None
+        reclaimed = row["reclaimed_at"] is not None
+        return {
+            "version_id": row["version_id"],
+            "id": row["version_id"],
+            "name": row["name"],
+            "registered": True,
+            "retired": retired,
+            "retired_at": row["retired_at"],
+            "retired_by": row["retired_by"],
+            "retirement_note": row["retirement_note"],
+            "reclaimed": reclaimed,
+            "reclaimed_at": row["reclaimed_at"],
+            "reclaimed_by": row["reclaimed_by"],
+            "reclaim_note": row["reclaim_note"],
+            "protected": bool(protection),
+            "reclaimable": retired and not reclaimed and not protection,
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def _artifact_detail(
+        self, conn: sqlite3.Connection, version_id: str
+    ) -> dict[str, Any]:
+        row = self._require_artifact(conn, version_id)
+        protection = self._version_reclaim_protection(conn, version_id)
+        reclamations = [
+            _row_to_dict(item)
+            for item in conn.execute(
+                "SELECT * FROM artifact_reclamations WHERE version_id = ? "
+                "ORDER BY reclaimed_at, rowid",
+                (version_id,),
+            ).fetchall()
+        ]
+        detail = self._artifact_summary(row, protection)
+        detail.update(
+            {
+                "dependencies": self._artifact_direct_dependencies(conn, version_id),
+                "all_dependencies": self._artifact_transitive_dependencies(
+                    conn, version_id
+                ),
+                "dependents": self._artifact_direct_dependents(conn, version_id),
+                "installable": not self._artifact_is_retired(row),
+                "claim_blockers": self._artifact_claim_blockers(conn, version_id),
+                "protection_blockers": protection,
+                "reclamations": reclamations,
+                "reclamation_records": len(reclamations),
+            }
+        )
+        return detail
+
+    def _batch_artifact_summary(
+        self,
+        conn: sqlite3.Connection,
+        ops: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        entries: list[dict[str, Any]] = []
+        effective_by_resource: dict[str, Optional[str]] = {}
+        for op in ops:
+            if not op.get("artifact_version") and not op.get("artifact_claim"):
+                continue
+            resource = op["resource_name"]
+            if resource not in effective_by_resource:
+                effective_by_resource[resource] = self._effective_version_id(
+                    conn, resource
+                )
+            target_row = (
+                self._artifact_row(conn, op["artifact_version"])
+                if op.get("artifact_version")
+                else None
+            )
+            entries.append(
+                {
+                    "operation_name": op["name"],
+                    "operation_id": op["id"],
+                    "resource_name": resource,
+                    "target_version_id": op.get("artifact_version"),
+                    "original_version_id": op.get("artifact_original"),
+                    "effective_version_id": effective_by_resource[resource],
+                    "target_retired": bool(
+                        target_row is not None
+                        and self._artifact_is_retired(target_row)
+                    ),
+                    "target_claim_blockers": self._artifact_claim_blockers(
+                        conn, op["artifact_version"]
+                    )
+                    if op.get("artifact_version")
+                    else [],
+                    "forward_status": op["forward_status"],
+                    "compensation_status": op["compensation_status"],
+                }
+            )
+        protection = self._artifact_protection_map(conn)
+        return {
+            "operations": entries,
+            "effective_by_resource": effective_by_resource,
+            "protected_versions": sorted(protection),
+        }
+
+    # ------------------------------------------------------------------
     # Serialization / graph
     # ------------------------------------------------------------------
 
@@ -3009,6 +3819,12 @@ class ReleaseService:
                 "SELECT * FROM resource_locks WHERE operation_id = ? ORDER BY acquired_at DESC LIMIT 1",
                 (op_id,),
             ).fetchone()
+            artifact_claim = conn.execute(
+                "SELECT * FROM artifact_claims WHERE operation_id = ? "
+                "ORDER BY claimed_at DESC LIMIT 1",
+                (op_id,),
+            ).fetchone()
+            effective_artifact = self._effective_artifact_row(conn, op["resource_name"])
 
             prereq_names = [
                 graph["by_id"][x]["name"]
@@ -3045,6 +3861,16 @@ class ReleaseService:
             comp_blockers = self._compensation_claim_blockers(conn, op)
             # Some blockers describe current state rather than DAG; expose both.
             comp_eligible = not comp_blockers and batch["status"] == ROLLING_BACK
+
+            artifact_blockers = (
+                self._artifact_claim_blockers(conn, op["artifact_version"])
+                if op["artifact_version"]
+                else []
+            )
+            if artifact_blockers:
+                # A retired target (or transitive dependency) removes the
+                # version from new installs without affecting reporting.
+                can_claim = False
 
             if batch["status"] == COMPLETED:
                 rollback_outcome = "NOT_REQUIRED_SUCCESSFUL_BATCH"
@@ -3087,6 +3913,8 @@ class ReleaseService:
                     "settled": self._operation_settled(op),
                     "can_claim_forward": can_claim,
                     "claimable": can_claim,
+                    "claim_blockers": artifact_blockers,
+                    "artifact_claim_blockers": artifact_blockers,
                     "reservation_open": reservation_open,
                     "compensation_eligible": comp_eligible,
                     "compensation_blockers": comp_blockers,
@@ -3100,6 +3928,16 @@ class ReleaseService:
                     "latest_attempt": _row_to_dict(attempt),
                     "latest_compensation_attempt": _row_to_dict(comp_attempt),
                     "resource_lock": _row_to_dict(lock),
+                    "artifact_version": op["artifact_version"],
+                    "artifact_target": op["artifact_version"],
+                    "artifact_original": artifact_claim["original_version_id"]
+                    if artifact_claim is not None
+                    else None,
+                    "artifact_claim": _row_to_dict(artifact_claim),
+                    "effective_artifact": _row_to_dict(effective_artifact),
+                    "effective_artifact_version": effective_artifact["version_id"]
+                    if effective_artifact is not None
+                    else None,
                 }
             )
 
@@ -3141,6 +3979,7 @@ class ReleaseService:
             "released_at": batch["released_at"],
             "operations": ops,
             "resources": resources,
+            "artifacts": self._batch_artifact_summary(conn, ops),
             "counts": {
                 "operations": len(ops),
                 "succeeded": sum(o["forward_status"] == SUCCEEDED for o in ops),

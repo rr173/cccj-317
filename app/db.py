@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS operations (
     resource_name TEXT NOT NULL,
     position INTEGER NOT NULL,
     compensatable INTEGER NOT NULL DEFAULT 0,
+    artifact_version TEXT,
     forward_status TEXT NOT NULL,
     compensation_status TEXT NOT NULL,
     disposition_reason TEXT,
@@ -230,6 +231,72 @@ CREATE TABLE IF NOT EXISTS events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_batch ON events(batch_id, id);
+
+-- ---------------------------------------------------------------------
+-- Artifact catalog, retirement and simulated reclamation
+-- ---------------------------------------------------------------------
+-- ``version_id`` is the primary key and is never reused, not even after the
+-- version has been retired and reclaimed.  A version's direct artifact
+-- dependencies are frozen at registration time.
+
+CREATE TABLE IF NOT EXISTS artifacts (
+    version_id TEXT PRIMARY KEY,
+    name TEXT,
+    retired_at TEXT,
+    retired_by TEXT,
+    retirement_note TEXT,
+    reclaimed_at TEXT,
+    reclaimed_by TEXT,
+    reclaim_note TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS artifact_dependencies (
+    version_id TEXT NOT NULL REFERENCES artifacts(version_id),
+    depends_on_version_id TEXT NOT NULL REFERENCES artifacts(version_id),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (version_id, depends_on_version_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_artifact_dependencies_dep
+    ON artifact_dependencies(depends_on_version_id);
+
+-- One row per accepted simulated reclaim.  Rows are never deleted, so the
+-- catalog keeps an audit trail even though no real artifact store is touched.
+CREATE TABLE IF NOT EXISTS artifact_reclamations (
+    id TEXT PRIMARY KEY,
+    version_id TEXT NOT NULL REFERENCES artifacts(version_id),
+    reclaimed_by TEXT,
+    note TEXT,
+    reclaimed_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_artifact_reclamations_version
+    ON artifact_reclamations(version_id);
+
+-- Protection is derived from live batch/attempt state; this table only records
+-- which artifact version a claim took a usage right to, so reports and
+-- rollbacks keep working after retirement.  ``target_version_id`` is the
+-- version the operation intended to install; ``original_version_id`` is the
+-- resource's most recently confirmed effective version at claim time.
+CREATE TABLE IF NOT EXISTS artifact_claims (
+    attempt_id TEXT PRIMARY KEY REFERENCES operation_attempts(id),
+    batch_id TEXT NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
+    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    target_version_id TEXT NOT NULL REFERENCES artifacts(version_id),
+    original_version_id TEXT REFERENCES artifacts(version_id),
+    claimed_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_artifact_claims_batch
+    ON artifact_claims(batch_id);
+
+CREATE INDEX IF NOT EXISTS idx_artifact_claims_target
+    ON artifact_claims(target_version_id);
+
+CREATE INDEX IF NOT EXISTS idx_artifact_claims_original
+    ON artifact_claims(original_version_id);
 """
 
 
@@ -258,6 +325,11 @@ def init_db(conn: sqlite3.Connection) -> None:
 _ADDED_COLUMNS = {
     "batches": {
         "oncall_group": "TEXT",
+    },
+    "operations": {
+        # NULL means the operation was created without pinning an artifact
+        # version; such operations never change any artifact state.
+        "artifact_version": "TEXT",
     },
 }
 

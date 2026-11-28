@@ -92,6 +92,109 @@ pytest -q
     - 批次最终为 `CLOSED_RESIDUAL`，与 `CLOSED_CLEAN` 明确区分。
 13. 只有所有已领取操作都有明确最终处置（未执行、补偿成功、人工恢复或残留接受），批次才关闭并释放资源锁。历史锁记录仍可通过 `GET /resources?all=true` 查看。
 
+## 制品登记、退役与模拟回收
+
+固定发布版本时，服务还维护一个**本地制品目录**，用来记录版本、退役状态和模拟回收记录。服务**不连接真实制品库**；回收只在服务内记录，用于演练与审计。
+
+### 登记
+
+```bash
+curl -sS -X POST http://localhost:8080/artifacts \
+  -H 'Content-Type: application/json' \
+  -d '{"version_id": "api-2026.11.1", "depends_on": ["base-2026.10.0"]}'
+```
+
+- `version_id` 即版本 ID，**不可复用**：登记过（即使之后退役、回收）的 ID 再次登记会返回 `409 ARTIFACT_ALREADY_REGISTERED`。
+- 新版本只能依赖**已登记且未退役**的版本；缺失返回 `422 ARTIFACT_DEPENDENCY_NOT_REGISTERED`，已退役返回 `409 ARTIFACT_DEPENDENCY_RETIRED`。
+- 依赖在登记后**冻结不变**；没有修改依赖的接口，重新登记同 ID 会失败。
+- 支持直接依赖、间接依赖（传递闭包）。
+
+### 在发布操作中指定制品
+
+创建批次时可给操作加 `artifact_version`：
+
+```bash
+curl -sS -X POST http://localhost:8080/batches \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "id": "release-44",
+    "operations": [
+      {"name": "deploy-api", "resource_name": "api-cluster",
+       "artifact_version": "api-2026.11.1", "compensatable": true}
+    ]
+  }'
+```
+
+- 创建时校验版本必须已登记且未退役（含间接依赖），否则 `409 ARTIFACT_RETIRED`。
+- **不指定 `artifact_version` 的旧操作完全不受影响**，不会改变任何制品状态。
+- **创建批次和预约本身都不取得使用权**：只有第一次正向领取成功时才取得使用权（`artifact_claims`）。因此预约中的批次，其目标版本仍可被退役/回收，取消失败于领取时。
+
+### 使用权的取得与版本状态
+
+- **目标版本**（`target_version_id`）：操作在创建时固定的版本。
+- **原版本**（`original_version_id`）：领取时该资源**最近一次确认生效**的版本；没有则为 `null`。
+- 生效版本只由**明确成功**的安装改变；未执行、未决或未知不会改变它。
+- 补偿成功或人工恢复会把该资源的生效版本恢复为原版本；接受残留表示确认目标仍然生效。
+
+### 退役
+
+```bash
+curl -sS -X POST http://localhost:8080/artifacts/api-2026.11.1/retire \
+  -H 'Content-Type: application/json' -d '{"acted_by": "release-team"}'
+```
+
+- 退役后**禁止新安装**使用该版本，包括通过间接依赖引入；新领取返回 `409 ARTIFACT_RETIRED`（`details.blockers` 指出具体是哪个版本、是否 indirect）。
+- 退役**不撤销已取得的使用权**：已领取的操作仍能正常回报、补偿和回滚。
+- 退役是幂等的，重复调用不会报错。
+
+### 回收（仅在服务中模拟）
+
+```bash
+# 先看是什么阻止了回收
+curl -sS http://localhost:8080/artifacts/api-2026.11.1/reclaim-blockers
+
+# 尝试回收
+curl -sS -X POST http://localhost:8080/artifacts/api-2026.11.1/reclaim \
+  -H 'Content-Type: application/json' -d '{"acted_by": "gc-bot", "note": "quarterly cleanup"}'
+```
+
+- 只有**已退役且不再受保护**的版本可以回收；未退役返回 `409 ARTIFACT_NOT_RETIRED`。
+- 被保护时返回 `409 ARTIFACT_PROTECTED`，`details.blockers` 列出每个阻止原因，并汇总
+  `details.protected_resources`（受影响的资源）与 `details.protected_releases`（受影响的批次）。
+- 回收成功返回 `reclamation_id` 并留下不可删除的回收记录（`reclamations`），`artifact` 本身仍可查询。
+- 重试已回收的版本是幂等的：返回 `already_reclaimed=true`，不会新增记录。
+
+#### 保护规则（决定能否回收）
+
+| 原因 `reason` | 何时保护 |
+| --- | --- |
+| `effective_version` | 该版本仍是某资源当前生效版本；**批次结束后仍保护**，直到被后续操作替换 |
+| `claim_in_flight` | 领取后结果未决或未知：同时保护目标与原版本 |
+| `rollback_source` | 安装明确成功、批次仍在跑：原版本仍须保留以便回滚 |
+| `original_retained` | 明确未执行、补偿成功或人工恢复：只保留原版本（通常已等于生效版本） |
+| `indirect_dependency` | 受保护的版本通过依赖链间接需要它；`root_reason` 给出根因 |
+
+- 批次成功结束或人工接受残留时，只保留目标；补偿成功或人工确认恢复时只保留原版本。
+- **补偿失败或未知不会提前解除保护**（若尚未回滚，目标仍生效；原版本仍可能是回滚源）。
+- 接受残留若同时处置多个操作，**每个资源都按各自结果处理**。
+- 以上保护都**包括间接依赖**。
+
+保护是**从实时状态推导**的（不落一份可被重放篡改的保护表），因此：
+- 重试已有领取或回报**不会重新取得使用权，也不会误解除保护**；
+- **服务重启后保护依然存在**；
+- 退役与领取竞争时，两者都在 `BEGIN IMMEDIATE` 事务内串行化，**不会同时得到互相冲突的许可**：要么领取先成功并保留使用权，要么退役先提交、领取被拒。
+
+### 查看
+
+```bash
+curl -sS http://localhost:8080/artifacts                       # 全部版本（可加 ?retired=true&reclaimed=true 过滤）
+curl -sS http://localhost:8080/artifacts/api-2026.11.1         # 依赖、受保护状态、阻止回收原因、回收记录
+curl -sS http://localhost:8080/artifacts/api-2026.11.1/reclaim-blockers
+curl -sS http://localhost:8080/batches/release-44              # artifacts 段：目标/原版本/生效版本与阻止领取原因
+```
+
+各操作的 `claim_blockers` 字段会说明被退役/回收阻止领取的具体版本；模拟器遇到这种情况会在 `blocked` 中返回 `ARTIFACT_RETIRED`，不会失败退出。
+
 ## 发布预约（维护时间）
 
 每个值班组（on-call group）预先配置：
@@ -149,7 +252,7 @@ GET /batches/{id}/reservation
 
 ## 主要 API
 
-核心批次、领取、回报、补偿、人工处置和资源接口同时提供根路径与 `/api/v1` 前缀；模拟器和审计事件目前挂在根路径。批次资源名也支持 `/release-batches/...` 别名。
+核心批次、领取、回报、补偿、人工处置、资源与制品接口同时提供根路径与 `/api/v1` 前缀；模拟器和审计事件目前挂在根路径。批次资源名也支持 `/release-batches/...` 别名。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -168,6 +271,12 @@ GET /batches/{id}/reservation
 | `POST` | `/batches/{batch_id}/operations/{op}/accept-residual` | 接受该操作及先决链残留 |
 | `GET` | `/resources` | 当前占用中的资源 |
 | `GET` | `/resources?all=true` | 包含已释放的历史锁 |
+| `POST` | `/artifacts` | 登记制品版本（版本 ID 不可复用） |
+| `GET` | `/artifacts` | 列出制品版本（`?retired=` / `?reclaimed=` 过滤） |
+| `GET` | `/artifacts/{version_id}` | 依赖、保护状态、阻止回收原因、回收记录 |
+| `POST` | `/artifacts/{version_id}/retire` | 退役版本（禁止新安装，不撤销已有使用权） |
+| `POST` | `/artifacts/{version_id}/reclaim` | 尝试模拟回收（仅已退役且不受保护时成功） |
+| `GET` | `/artifacts/{version_id}/reclaim-blockers` | 查看阻止回收的具体资源或发布 |
 | `GET` | `/batches/{batch_id}/events` | 审计事件 |
 | `PUT`/`POST` | `/oncall-groups/{group}`、`/oncall-groups` | 配置值班组、值班窗口与并发上限 |
 | `GET` | `/oncall-groups`、`/oncall-groups/{group}` | 查看值班组配置与当前占用 |
@@ -395,6 +504,10 @@ curl -sS -X POST \
 - `resource_locks` 上有部分唯一索引：同一资源至多存在一行 `released_at IS NULL`。
 - 预约表 `batch_reservations` 每个版本独立一行；部分唯一索引保证每个批次至多一行 `status IN ('ACTIVE')`。冲突检查在 `BEGIN IMMEDIATE` 事务内按分钟区间计算，跨进程安全。
 - `run_slots` 记录每个批次的实际运行名额；部分唯一索引保证每批次至多一个未释放名额。
+- `artifacts` 以 `version_id` 为主键，登记后永不删除，退役/回收时间只追加不覆盖；`artifact_dependencies` 记录登记时冻结的依赖。
+- `artifact_claims` 只在新的正向领取成功时写入一条，记录目标版本与领取时的原版本；重放同一 `attempt_id` 不会新增。
+- `artifact_reclamations` 每次成功模拟回收追加一行，保留完整回收记录；不接触任何真实制品库。
+- 制品保护由批次、操作、尝试和领取记录的实时状态推导，不单独持久化，因此重启和重放都不会丢失或误解除。
 - 服务可以多进程访问同一个 SQLite 文件；写事务和 `busy_timeout` 负责串行化。
 - 批次关闭后锁释放，但锁历史和事件保留，便于审计“谁在何时接受了残留”。
 - 预约时间全部按 UTC 整分钟计算，区间为 `[start, end)`；服务内部用 Unix 分钟整数运算。

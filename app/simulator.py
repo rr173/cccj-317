@@ -57,6 +57,18 @@ def run_forward(
                 ),
                 None,
             )
+            if ready is not None and ready["claim_blockers"]:
+                # The only remaining blocker is artifact retirement; surface it
+                # rather than retrying a claim the service will keep rejecting.
+                blocked = {
+                    "code": "ARTIFACT_RETIRED",
+                    "message": "The target artifact version cannot be installed by a new claim.",
+                    "details": {
+                        "operation": ready["name"],
+                        "blockers": ready["claim_blockers"],
+                    },
+                }
+                break
             if ready is not None:
                 blocked = service.forward_claim_blocker(batch_ref, ready["name"])
                 if blocked is not None:
@@ -76,8 +88,10 @@ def run_forward(
                 "RESERVATION_WINDOW_ENDED",
                 "GROUP_RUN_LIMIT_REACHED",
                 "RESERVATION_CONFLICT",
+                "ARTIFACT_RETIRED",
             }:
-                # Reservation-bound work simply waits; this is not a failure.
+                # Reservation-bound or artifact-retired work simply waits; this
+                # is not a failure and nothing is consumed.
                 blocked = {"code": exc.code, "message": exc.message, "details": exc.details}
                 break
             raise
